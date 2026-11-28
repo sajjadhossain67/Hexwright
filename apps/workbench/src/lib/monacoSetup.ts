@@ -21,6 +21,31 @@ export function initMonacoOffline(): void {
     }
   };
 
+  // Configure built-in TS/JS workers for modern ESNext + JSX autocomplete while letting
+  // Hexwright's backend workspace TypeScript LanguageService own authoritative semantic diagnostics
+  const tsCompilerOpts: monaco.languages.typescript.CompilerOptions = {
+    target: monaco.languages.typescript.ScriptTarget.ESNext,
+    module: monaco.languages.typescript.ModuleKind.ESNext,
+    moduleResolution: monaco.languages.typescript.ModuleResolutionKind.NodeJs,
+    jsx: monaco.languages.typescript.JsxEmit.ReactJSX,
+    allowJs: true,
+    allowNonTsExtensions: true,
+    esModuleInterop: true,
+    strict: true
+  };
+  monaco.languages.typescript.typescriptDefaults.setCompilerOptions(tsCompilerOpts);
+  monaco.languages.typescript.javascriptDefaults.setCompilerOptions(tsCompilerOpts);
+  monaco.languages.typescript.typescriptDefaults.setDiagnosticsOptions({
+    noSemanticValidation: true,
+    noSyntaxValidation: false
+  });
+  monaco.languages.typescript.javascriptDefaults.setDiagnosticsOptions({
+    noSemanticValidation: true,
+    noSyntaxValidation: false
+  });
+  monaco.languages.typescript.typescriptDefaults.setEagerModelSync(true);
+  monaco.languages.typescript.javascriptDefaults.setEagerModelSync(true);
+
   monaco.editor.defineTheme('hexwright-glass-dark', {
     base: 'vs-dark',
     inherit: true,

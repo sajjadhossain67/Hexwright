@@ -617,4 +617,178 @@ describe('Core Malvek agent loop, two-file regression, selective undo, conflicts
       await backend.shutdown();
     }
   });
+
+  it('supports surgical edit_file (search/replace), write_file (auto-mkdir), delete_file with WAL undo, and text-mode Auto-Apply', async () => {
+    const { repoDir, dbPath } = createRegressionFixture();
+    const backend = new HexwrightBackend({ dbPath, forceSessionOnlyVault: true });
+
+    const editServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
+        messages?: Array<{ role: string; content: string }>;
+      };
+      const lastUser = [...(body.messages ?? [])].reverse().find((m) => m.role === 'user')?.content ?? '';
+      const hasTool = (body.messages ?? []).some((m) => m.role === 'tool');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+
+      if (lastUser.includes('TEXT_SR_AUTO')) {
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  role: 'assistant',
+                  content: [
+                    '**src/invoice.mjs**',
+                    '```js',
+                    '<<<<<<< SEARCH',
+                    '  return Math.floor(discounted);',
+                    '=======',
+                    '  return Math.round(discounted);',
+                    '>>>>>>> REPLACE',
+                    '```'
+                  ].join('\n')
+                }
+              }
+            ]
+          })
+        );
+        return;
+      }
+
+      if (!hasTool) {
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: 'tool_calls',
+                message: {
+                  role: 'assistant',
+                  content: 'Using surgical edit_file + write_file + delete_file.',
+                  tool_calls: [
+                    {
+                      id: 'tc_edit_1',
+                      type: 'function',
+                      function: {
+                        name: 'edit_file',
+                        arguments: JSON.stringify({
+                          path: 'src/pricing.mjs',
+                          old_string: 'return subtotal + subtotal * (discountPercent / 100);',
+                          new_string: 'return subtotal - subtotal * (discountPercent / 100);',
+                          summary: 'Surgically fix discount sign'
+                        })
+                      }
+                    },
+                    {
+                      id: 'tc_write_1',
+                      type: 'function',
+                      function: {
+                        name: 'write_file',
+                        arguments: JSON.stringify({
+                          path: 'src/nested/helper.mjs',
+                          content: 'export const HELPER_READY = true;\n',
+                          summary: 'Create nested helper file'
+                        })
+                      }
+                    },
+                    {
+                      id: 'tc_del_1',
+                      type: 'function',
+                      function: {
+                        name: 'delete_file',
+                        arguments: JSON.stringify({
+                          path: 'src/nested/helper.mjs',
+                          summary: 'Delete helper to test WAL undo restore'
+                        })
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          })
+        );
+        return;
+      }
+
+      res.end(
+        JSON.stringify({
+          choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'All edits applied cleanly.' } }]
+        })
+      );
+    });
+
+    await new Promise<void>((r) => editServer.listen(0, '127.0.0.1', r));
+    const editPort = (editServer.address() as { port: number }).port;
+
+    try {
+      const { workspace } = await backend.openWorkspace(repoDir);
+      backend.storage.updateWorkspaceSettings(workspace.id, {
+        approvalMode: 'workspace-automation',
+        autoApproveEdits: true
+      });
+      const profile = backend.saveProvider({
+        displayName: 'Surgical Edit Profile',
+        protocol: 'local-server',
+        baseUrl: `http://127.0.0.1:${editPort}/v1`,
+        modelId: 'surgical-coder',
+        headers: [],
+        capabilities: { streaming: false, toolCalls: true, modelListing: false, contextSize: 16384, usageReporting: false }
+      });
+
+      const res = await backend.startRun({
+        workspaceId: workspace.id,
+        mode: 'build',
+        prompt: 'Fix pricing and create/delete helper',
+        providerProfileId: profile.id,
+        modelId: 'surgical-coder',
+        referencedFiles: [],
+        pinnedFiles: [],
+        excludedFiles: [],
+        openBuffers: [],
+        confirmedHostedSwitch: false
+      });
+
+      expect(res.run.status).toBe('completed');
+      expect(res.proposals).toHaveLength(3);
+      expect(fs.readFileSync(path.join(repoDir, 'src', 'pricing.mjs'), 'utf8')).toContain('subtotal - subtotal');
+      expect(fs.existsSync(path.join(repoDir, 'src', 'nested', 'helper.mjs'))).toBe(false);
+
+      // Selective undo on delete_file restores the deleted file from WAL checkpoint!
+      const delProposal = res.proposals[2]!;
+      const undoDel = await backend.undoPatch({ proposalId: delProposal.id, openBuffers: [] });
+      expect(undoDel.applied).toBe(true);
+      expect(fs.readFileSync(path.join(repoDir, 'src', 'nested', 'helper.mjs'), 'utf8')).toContain('HELPER_READY');
+
+      // Text-only SEARCH/REPLACE block ALSO auto-applies cleanly when workspace-automation + autoApproveEdits is enabled!
+      const textOnlyProfile = backend.saveProvider({
+        displayName: 'Text SR Auto Profile',
+        protocol: 'local-server',
+        baseUrl: `http://127.0.0.1:${editPort}/v1`,
+        modelId: 'text-only-sr',
+        headers: [],
+        capabilities: { streaming: false, toolCalls: false, modelListing: false, contextSize: 8192, usageReporting: false }
+      });
+      const srRes = await backend.startRun({
+        workspaceId: workspace.id,
+        mode: 'build',
+        prompt: 'TEXT_SR_AUTO fix invoice rounding',
+        providerProfileId: textOnlyProfile.id,
+        modelId: 'text-only-sr',
+        referencedFiles: [],
+        pinnedFiles: [],
+        excludedFiles: [],
+        openBuffers: [],
+        confirmedHostedSwitch: false
+      });
+      expect(srRes.run.status).toBe('completed');
+      expect(srRes.proposals[0]?.status).toBe('applied');
+      expect(fs.readFileSync(path.join(repoDir, 'src', 'invoice.mjs'), 'utf8')).toContain('Math.round(discounted)');
+    } finally {
+      await backend.shutdown();
+      editServer.close();
+    }
+  });
 });

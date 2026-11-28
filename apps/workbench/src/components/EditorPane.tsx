@@ -11,8 +11,10 @@ import {
   Navigation,
   RotateCcw,
   Save,
+  Search,
   Sparkles,
   Wand2,
+  WrapText,
   X
 } from 'lucide-react';
 import {
@@ -45,8 +47,12 @@ interface EditorPaneProps {
   fontSize: number;
   tabSize: number;
   wordWrap: boolean;
+  autoSave: boolean;
   minimap: boolean;
   vimMode: boolean;
+  onToggleWordWrap: () => void;
+  onToggleAutoSave: () => void;
+  onSaveAllBuffers: () => void;
   buffers: EditorBuffer[];
   activePath: string | null;
   splitPath: string | null;
@@ -93,13 +99,35 @@ interface EditorPaneProps {
   onVimStatusChange: (status: string | null) => void;
 }
 
+function inferMonacoLanguage(relativePath: string): string {
+  const lower = relativePath.toLowerCase();
+  if (lower.endsWith('.ts') || lower.endsWith('.tsx') || lower.endsWith('.mts') || lower.endsWith('.cts')) return 'typescript';
+  if (lower.endsWith('.js') || lower.endsWith('.jsx') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) return 'javascript';
+  if (lower.endsWith('.json') || lower.endsWith('.json5')) return 'json';
+  if (lower.endsWith('.css') || lower.endsWith('.scss') || lower.endsWith('.less')) return 'css';
+  if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'html';
+  if (lower.endsWith('.md') || lower.endsWith('.mdx')) return 'markdown';
+  if (lower.endsWith('.py')) return 'python';
+  if (lower.endsWith('.rs')) return 'rust';
+  if (lower.endsWith('.go')) return 'go';
+  if (lower.endsWith('.yaml') || lower.endsWith('.yml')) return 'yaml';
+  if (lower.endsWith('.sql')) return 'sql';
+  if (lower.endsWith('.sh') || lower.endsWith('.bash')) return 'shell';
+  if (lower.endsWith('.ps1')) return 'powershell';
+  return 'plaintext';
+}
+
 export const EditorPane: React.FC<EditorPaneProps> = ({
   theme,
   fontSize,
   tabSize,
   wordWrap,
+  autoSave,
   minimap,
   vimMode,
+  onToggleWordWrap,
+  onToggleAutoSave,
+  onSaveAllBuffers,
   buffers,
   activePath,
   splitPath,
@@ -148,6 +176,9 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   const splitEditorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
   const diffEditorRef = useRef<monaco.editor.IStandaloneDiffEditor | null>(null);
   const suppressChangeRef = useRef(false);
+  const modelsRef = useRef<Map<string, monaco.editor.ITextModel>>(new Map());
+  const viewStatesRef = useRef<Map<string, monaco.editor.ICodeEditorViewState | null>>(new Map());
+  const prevActivePathRef = useRef<string | null>(null);
 
   const [selectedProposalFileIdx, setSelectedProposalFileIdx] = useState(0);
   const [hunkAcceptance, setHunkAcceptance] = useState<Record<string, Set<string>>>({});
@@ -155,10 +186,53 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   const [inlinePrompt, setInlinePrompt] = useState('');
   const [inlineBusy, setInlineBusy] = useState(false);
   const [cursorLine, setCursorLine] = useState(1);
+  const [diffSideBySide, setDiffSideBySide] = useState(true);
 
   const activeBuffer = buffers.find((b) => b.relativePath === activePath) ?? null;
   const splitBuffer = splitPath ? buffers.find((b) => b.relativePath === splitPath) ?? null : null;
   const monacoTheme = theme === 'glass-light' ? 'hexwright-glass-light' : 'hexwright-glass-dark';
+
+  const getOrCreateModel = (buf: EditorBuffer): monaco.editor.ITextModel => {
+    const existing = modelsRef.current.get(buf.relativePath);
+    if (existing && !existing.isDisposed()) {
+      const lang = buf.language || inferMonacoLanguage(buf.relativePath);
+      if (existing.getLanguageId() !== lang) {
+        monaco.editor.setModelLanguage(existing, lang);
+      }
+      return existing;
+    }
+    const uri = monaco.Uri.parse(`file:///${buf.relativePath.replace(/^\/+/, '')}`);
+    const existingByUri = monaco.editor.getModel(uri);
+    const lang = buf.language || inferMonacoLanguage(buf.relativePath);
+    const model = existingByUri && !existingByUri.isDisposed()
+      ? existingByUri
+      : monaco.editor.createModel(buf.content, lang, uri);
+    modelsRef.current.set(buf.relativePath, model);
+    return model;
+  };
+
+  // Dispose Monaco models for tabs that were closed so memory never leaks
+  useEffect(() => {
+    const openSet = new Set(buffers.map((b) => b.relativePath));
+    for (const [rel, model] of [...modelsRef.current.entries()]) {
+      if (!openSet.has(rel)) {
+        if (!model.isDisposed()) model.dispose();
+        modelsRef.current.delete(rel);
+        viewStatesRef.current.delete(rel);
+      }
+    }
+  }, [buffers]);
+
+  // Dispose all cached models on unmount
+  useEffect(() => {
+    return () => {
+      for (const model of modelsRef.current.values()) {
+        if (!model.isDisposed()) model.dispose();
+      }
+      modelsRef.current.clear();
+      viewStatesRef.current.clear();
+    };
+  }, []);
 
   // Reset hunk selections when switching proposal
   useEffect(() => {
@@ -188,9 +262,9 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       editorRef.current = null;
       return;
     }
+    const initialModel = activeBuffer ? getOrCreateModel(activeBuffer) : null;
     const ed = monaco.editor.create(primaryMountRef.current, {
-      value: activeBuffer?.content ?? '',
-      language: activeBuffer?.language ?? 'plaintext',
+      model: initialModel,
       theme: monacoTheme,
       automaticLayout: true,
       minimap: { enabled: minimap },
@@ -198,12 +272,26 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       tabSize,
       wordWrap: wordWrap ? 'on' : 'off',
       fontFamily: "'Cascadia Code', 'JetBrains Mono', Consolas, monospace",
+      fontLigatures: true,
       smoothScrolling: true,
       cursorBlinking: 'smooth',
+      cursorSmoothCaretAnimation: 'on',
       renderWhitespace: 'selection',
+      bracketPairColorization: { enabled: true },
+      guides: { bracketPairs: true, indentation: true },
+      stickyScroll: { enabled: true },
+      autoClosingBrackets: 'always',
+      autoClosingQuotes: 'always',
+      autoIndent: 'full',
+      formatOnPaste: true,
+      linkedEditing: true,
+      quickSuggestions: true,
+      suggestOnTriggerCharacters: true,
+      inlineSuggest: { enabled: true },
       padding: { top: 10, bottom: 10 }
     });
     editorRef.current = ed;
+    prevActivePathRef.current = activeBuffer?.relativePath ?? null;
 
     const changeSub = ed.onDidChangeModelContent(() => {
       if (suppressChangeRef.current) return;
@@ -316,11 +404,15 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     });
 
     return () => {
+      if (prevActivePathRef.current) {
+        viewStatesRef.current.set(prevActivePathRef.current, ed.saveViewState());
+      }
       changeSub.dispose();
       posSub.dispose();
       selSub.dispose();
       for (const hp of hoverProviders) hp.dispose();
       inlineProvider.dispose();
+      ed.setModel(null);
       ed.dispose();
       editorRef.current = null;
     };
@@ -329,19 +421,35 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   const activePathRef = useRef<string | null>(activePath);
   activePathRef.current = activePath;
 
-  // Sync active buffer content & language into primary Monaco editor
+  // Swap per-file Monaco ITextModel on tab switch (preserving full Ctrl+Z undo stack & scroll/cursor view state!)
   useEffect(() => {
     const ed = editorRef.current;
     if (!ed || !activeBuffer) return;
-    const model = ed.getModel();
-    if (!model) return;
-    if (model.getLanguageId() !== activeBuffer.language) {
-      monaco.editor.setModelLanguage(model, activeBuffer.language);
+
+    const prevPath = prevActivePathRef.current;
+    if (prevPath && prevPath !== activeBuffer.relativePath) {
+      viewStatesRef.current.set(prevPath, ed.saveViewState());
     }
-    if (ed.getValue() !== activeBuffer.content) {
+
+    const model = getOrCreateModel(activeBuffer);
+    if (ed.getModel() !== model) {
+      suppressChangeRef.current = true;
+      ed.setModel(model);
+      const savedView = viewStatesRef.current.get(activeBuffer.relativePath);
+      if (savedView) ed.restoreViewState(savedView);
+      suppressChangeRef.current = false;
+    }
+    prevActivePathRef.current = activeBuffer.relativePath;
+
+    // Push external updates (e.g., Malvek apply / format / disk reload) without destroying Monaco undo history
+    if (model.getValue() !== activeBuffer.content) {
       suppressChangeRef.current = true;
       const pos = ed.getPosition();
-      ed.setValue(activeBuffer.content);
+      model.pushEditOperations(
+        [],
+        [{ range: model.getFullModelRange(), text: activeBuffer.content }],
+        () => null
+      );
       if (pos) ed.setPosition(pos);
       suppressChangeRef.current = false;
     }
@@ -411,36 +519,43 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     ed.focus();
   }, [jumpTarget?.nonce, activePath]);
 
-  // Mount secondary split Monaco editor
+  // Mount secondary split Monaco editor sharing the same live ITextModel for real-time synced editing
   useEffect(() => {
     if (!splitMountRef.current || !splitBuffer || reviewingProposal || conflictReview || gitDiffPreview) {
+      splitEditorRef.current?.setModel(null);
       splitEditorRef.current?.dispose();
       splitEditorRef.current = null;
       return;
     }
+    const splitModel = getOrCreateModel(splitBuffer);
     const ed = monaco.editor.create(splitMountRef.current, {
-      value: splitBuffer.content,
-      language: splitBuffer.language,
+      model: splitModel,
       theme: monacoTheme,
       automaticLayout: true,
       minimap: { enabled: false },
       fontSize,
       tabSize,
+      wordWrap: wordWrap ? 'on' : 'off',
       readOnly: false,
+      bracketPairColorization: { enabled: true },
+      autoClosingBrackets: 'always',
+      autoClosingQuotes: 'always',
       fontFamily: "'Cascadia Code', 'JetBrains Mono', Consolas, monospace"
     });
     splitEditorRef.current = ed;
     const sub = ed.onDidChangeModelContent(() => {
+      if (suppressChangeRef.current) return;
       onChangeBuffer(splitBuffer.relativePath, ed.getValue());
     });
     return () => {
       sub.dispose();
+      ed.setModel(null);
       ed.dispose();
       splitEditorRef.current = null;
     };
   }, [splitBuffer?.relativePath, Boolean(reviewingProposal), Boolean(conflictReview), Boolean(gitDiffPreview)]);
 
-  // Mount Monaco DiffEditor for Patch Proposal review
+  // Mount syntax-highlighted Monaco DiffEditor for Patch Proposal review (supports Side-by-Side & Inline)
   useEffect(() => {
     if (!reviewingProposal || !diffMountRef.current) {
       diffEditorRef.current?.dispose();
@@ -450,15 +565,17 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     const file = reviewingProposal.files[selectedProposalFileIdx];
     if (!file) return;
 
+    const lang = inferMonacoLanguage(file.relativePath);
     const diffEd = monaco.editor.createDiffEditor(diffMountRef.current, {
       theme: monacoTheme,
       automaticLayout: true,
       readOnly: true,
-      renderSideBySide: true,
-      fontSize
+      renderSideBySide: diffSideBySide,
+      fontSize,
+      fontFamily: "'Cascadia Code', 'JetBrains Mono', Consolas, monospace"
     });
-    const origModel = monaco.editor.createModel(file.originalContent, undefined);
-    const modModel = monaco.editor.createModel(file.proposedContent, undefined);
+    const origModel = monaco.editor.createModel(file.originalContent, lang);
+    const modModel = monaco.editor.createModel(file.proposedContent, lang);
     diffEd.setModel({ original: origModel, modified: modModel });
     diffEditorRef.current = diffEd;
 
@@ -468,7 +585,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       modModel.dispose();
       diffEditorRef.current = null;
     };
-  }, [reviewingProposal?.id, selectedProposalFileIdx, monacoTheme, fontSize]);
+  }, [reviewingProposal?.id, selectedProposalFileIdx, monacoTheme, fontSize, diffSideBySide]);
 
   const toggleHunk = (relativePath: string, hunkId: string) => {
     setHunkAcceptance((prev) => {
@@ -497,6 +614,12 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
                 onCloseReview();
                 onCloseGitDiff();
                 onSelectTab(b.relativePath);
+              }}
+              onMouseDown={(e) => {
+                if (e.button === 1) {
+                  e.preventDefault();
+                  onCloseTab(b.relativePath);
+                }
               }}
               data-testid={`editor-tab-${b.relativePath}`}
             >
@@ -590,6 +713,38 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
               </button>
               <button
                 type="button"
+                className="hw-btn hw-btn-icon"
+                title="Find & Replace in File (Ctrl+H)"
+                aria-label="Find and Replace"
+                onClick={() => {
+                  editorRef.current?.focus();
+                  editorRef.current?.trigger('hexwright', 'editor.action.startFindReplaceAction', null);
+                }}
+                data-testid="btn-editor-find"
+              >
+                <Search size={12} />
+              </button>
+              <button
+                type="button"
+                className={`hw-btn hw-btn-icon ${wordWrap ? 'hw-btn-active-glass' : ''}`}
+                title="Toggle Word Wrap (Alt+Z)"
+                aria-label="Toggle word wrap"
+                onClick={onToggleWordWrap}
+                data-testid="btn-toggle-wrap"
+              >
+                <WrapText size={12} />
+              </button>
+              <button
+                type="button"
+                className={`hw-btn ${autoSave ? 'hw-btn-active-glass' : ''}`}
+                title="Automatically save edits after 900ms idle"
+                onClick={onToggleAutoSave}
+                data-testid="btn-toggle-autosave"
+              >
+                Auto {autoSave ? 'On' : 'Off'}
+              </button>
+              <button
+                type="button"
                 className="hw-btn"
                 disabled={!activeBuffer.isDirty}
                 onClick={() => onSaveBuffer(activeBuffer.relativePath)}
@@ -597,6 +752,17 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
               >
                 <Save size={12} /> Save
               </button>
+              {buffers.filter((b) => b.isDirty).length > 1 && (
+                <button
+                  type="button"
+                  className="hw-btn"
+                  title="Save All Open Files (Ctrl+Shift+S)"
+                  onClick={onSaveAllBuffers}
+                  data-testid="btn-save-all"
+                >
+                  Save All
+                </button>
+              )}
               <button
                 type="button"
                 className="hw-btn hw-btn-icon"
@@ -857,7 +1023,16 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
               </span>
               <span style={{ fontWeight: 600 }}>{reviewingProposal.summary}</span>
             </div>
-            <div style={{ display: 'flex', gap: 6 }}>
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <button
+                type="button"
+                className="hw-btn"
+                title="Toggle Side-by-Side or Inline Diff View"
+                onClick={() => setDiffSideBySide((v) => !v)}
+                data-testid="btn-toggle-diff-layout"
+              >
+                {diffSideBySide ? 'Inline Diff' : 'Side-by-Side'}
+              </button>
               {reviewingProposal.status === 'pending' || reviewingProposal.status === 'conflict' ? (
                 <>
                   <button

@@ -32,18 +32,31 @@ import {
   ToolCallLog
 } from '@hexwright/contracts';
 
-/** Zero-dependency XSS-safe fenced code block renderer with one-click Copy */
-const MessageBody: React.FC<{ content: string }> = ({ content }) => {
+/** Zero-dependency XSS-safe fenced code block renderer with one-click Copy & Apply to Active File */
+const MessageBody: React.FC<{
+  content: string;
+  activeFilePath: string | null;
+  onApplySnippet?: (code: string, targetPath?: string) => void;
+}> = ({ content, activeFilePath, onApplySnippet }) => {
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
-  const parts: Array<{ type: 'text' | 'code'; lang?: string; value: string }> = [];
-  const regex = /```([A-Za-z0-9_+-]*)\r?\n([\s\S]*?)```/g;
+  const [appliedIdx, setAppliedIdx] = useState<number | null>(null);
+  const parts: Array<{ type: 'text' | 'code'; lang?: string; pathHint?: string; value: string }> = [];
+  const regex = /```([^\r\n]*)\r?\n([\s\S]*?)```/g;
   let lastIdx = 0;
   let m: RegExpExecArray | null;
   while ((m = regex.exec(content)) !== null) {
     if (m.index > lastIdx) {
       parts.push({ type: 'text', value: content.slice(lastIdx, m.index) });
     }
-    parts.push({ type: 'code', lang: m[1] || 'code', value: (m[2] ?? '').replace(/\n$/, '') });
+    const info = (m[1] || '').trim();
+    const pathMatch = /path=["']([^"']+)["']/.exec(info) || /[:\s]([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,10})$/.exec(info);
+    const lang = info.split(/[\s:]/)[0] || 'code';
+    parts.push({
+      type: 'code',
+      lang,
+      pathHint: pathMatch?.[1],
+      value: (m[2] ?? '').replace(/\n$/, '')
+    });
     lastIdx = regex.lastIndex;
   }
   if (lastIdx < content.length) {
@@ -77,23 +90,45 @@ const MessageBody: React.FC<{ content: string }> = ({ content }) => {
                 borderBottom: '1px solid var(--hw-hairline)',
                 fontSize: 10.5,
                 color: 'var(--hw-text-muted)',
-                background: 'var(--hw-glass-subtle)'
+                background: 'var(--hw-glass-subtle)',
+                gap: 6
               }}
             >
-              <span className="hw-mono">{part.lang}</span>
-              <button
-                type="button"
-                className="hw-btn hw-btn-ghost"
-                style={{ height: 20, padding: '0 6px', fontSize: 10.5 }}
-                onClick={() => {
-                  void navigator.clipboard?.writeText(part.value);
-                  setCopiedIdx(idx);
-                  setTimeout(() => setCopiedIdx((c) => (c === idx ? null : c)), 1800);
-                }}
-              >
-                {copiedIdx === idx ? <Check size={10} /> : <Copy size={10} />}
-                {copiedIdx === idx ? 'Copied' : 'Copy'}
-              </button>
+              <span className="hw-mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {part.pathHint ? `${part.pathHint} (${part.lang})` : part.lang}
+              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                {onApplySnippet && (part.pathHint || activeFilePath) && (
+                  <button
+                    type="button"
+                    className="hw-btn hw-btn-ghost"
+                    style={{ height: 20, padding: '0 6px', fontSize: 10.5, color: 'var(--hw-accent-bright)' }}
+                    title={`Apply code block to ${part.pathHint || activeFilePath}`}
+                    onClick={() => {
+                      onApplySnippet(part.value, part.pathHint || activeFilePath || undefined);
+                      setAppliedIdx(idx);
+                      setTimeout(() => setAppliedIdx((c) => (c === idx ? null : c)), 1800);
+                    }}
+                    data-testid={`btn-apply-snippet-${idx}`}
+                  >
+                    {appliedIdx === idx ? <Check size={10} /> : <FileDiff size={10} />}
+                    {appliedIdx === idx ? 'Applied' : 'Apply'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="hw-btn hw-btn-ghost"
+                  style={{ height: 20, padding: '0 6px', fontSize: 10.5 }}
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(part.value);
+                    setCopiedIdx(idx);
+                    setTimeout(() => setCopiedIdx((c) => (c === idx ? null : c)), 1800);
+                  }}
+                >
+                  {copiedIdx === idx ? <Check size={10} /> : <Copy size={10} />}
+                  {copiedIdx === idx ? 'Copied' : 'Copy'}
+                </button>
+              </div>
             </div>
             <pre className="hw-mono" style={{ margin: 0, padding: '8px 10px', fontSize: 11.5, overflowX: 'auto', lineHeight: 1.45 }}>
               {part.value}
@@ -109,6 +144,10 @@ interface MalvekPanelProps {
   style?: React.CSSProperties;
   agentName: string;
   workspaceId: string | null;
+  activeFilePath: string | null;
+  autoApplyEdits: boolean;
+  onToggleAutoApplyEdits: (enabled: boolean) => void;
+  onApplyCodeSnippet: (code: string, targetPath?: string) => Promise<void>;
   mode: AgentMode;
   onModeChange: (m: AgentMode) => void;
   profiles: ProviderProfile[];
@@ -158,6 +197,10 @@ export const MalvekPanel: React.FC<MalvekPanelProps> = ({
   style,
   agentName,
   workspaceId,
+  activeFilePath,
+  autoApplyEdits,
+  onToggleAutoApplyEdits,
+  onApplyCodeSnippet,
   mode,
   onModeChange,
   profiles,
@@ -345,15 +388,39 @@ export const MalvekPanel: React.FC<MalvekPanelProps> = ({
         </div>
 
         {activeProfile && (
-          <input
-            className="hw-input hw-mono"
-            style={{ padding: '4px 8px', fontSize: 11.5 }}
-            aria-label="Model ID override"
-            placeholder="Model ID..."
-            value={selectedModelId}
-            onChange={(e) => onModelIdOverride(e.target.value)}
-            data-testid="input-agent-model-override"
-          />
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <input
+              className="hw-input hw-mono"
+              style={{ flex: 1, minWidth: 0, padding: '4px 8px', fontSize: 11.5 }}
+              aria-label="Model ID override"
+              placeholder="Model ID..."
+              value={selectedModelId}
+              onChange={(e) => onModelIdOverride(e.target.value)}
+              data-testid="input-agent-model-override"
+            />
+            {mode === 'build' && workspaceId && (
+              <div className="hw-pill-segment" role="group" aria-label="Edit application policy" style={{ flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className={!autoApplyEdits ? 'active' : ''}
+                  title="Preview every edit in Diff Review before writing to disk"
+                  onClick={() => onToggleAutoApplyEdits(false)}
+                  data-testid="btn-policy-review"
+                >
+                  Review
+                </button>
+                <button
+                  type="button"
+                  className={autoApplyEdits ? 'active' : ''}
+                  title="Apply Malvek edits automatically to workspace files (always undoable)"
+                  onClick={() => onToggleAutoApplyEdits(true)}
+                  data-testid="btn-policy-autoapply"
+                >
+                  Auto-Apply
+                </button>
+              </div>
+            )}
+          </div>
         )}
       </div>
 
@@ -399,7 +466,11 @@ export const MalvekPanel: React.FC<MalvekPanelProps> = ({
                 </button>
               )}
             </div>
-            <MessageBody content={m.content} />
+            <MessageBody
+              content={m.content}
+              activeFilePath={activeFilePath}
+              onApplySnippet={m.role === 'assistant' ? (code, targetPath) => void onApplyCodeSnippet(code, targetPath) : undefined}
+            />
             {m.citations.length > 0 && (
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 8 }}>
                 {m.citations.map((c, idx) => (

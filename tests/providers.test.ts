@@ -369,6 +369,30 @@ describe('Provider adapters conformance', () => {
     expect(edits).toHaveLength(1);
     expect(edits[0]?.relativePath).toBe('src/math.ts');
     expect(edits[0]?.content).toContain('a + b');
+
+    // Also supports SEARCH / REPLACE blocks (Aider/Cursor/Cline style)
+    const srSample = [
+      '**src/calc.ts**',
+      '```ts',
+      '<<<<<<< SEARCH',
+      'return a + b;',
+      '=======',
+      'return a - b;',
+      '>>>>>>> REPLACE',
+      '```'
+    ].join('\n');
+    const srEdits = parseTextOnlyPatchProposals(srSample);
+    expect(srEdits).toHaveLength(1);
+    expect(srEdits[0]?.mode).toBe('search-replace');
+    expect(srEdits[0]?.relativePath).toBe('src/calc.ts');
+    expect(srEdits[0]?.searchReplaces?.[0]?.replace).toBe('return a - b;');
+
+    // Also supports fenced language + filename info strings (```ts src/util.ts)
+    const infoSample = '```ts src/util.ts\nexport const ok = true;\n```';
+    const infoEdits = parseTextOnlyPatchProposals(infoSample);
+    expect(infoEdits).toHaveLength(1);
+    expect(infoEdits[0]?.relativePath).toBe('src/util.ts');
+    expect(infoEdits[0]?.content).toContain('export const ok = true;');
   });
 
   it('enforces multimodal imageInput capability matrix on OpenAI and Anthropic adapters with safe text-only fallback', async () => {

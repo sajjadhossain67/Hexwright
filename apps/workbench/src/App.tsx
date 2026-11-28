@@ -97,7 +97,8 @@ export const App: React.FC = () => {
   const [localRuntimeStatus, setLocalRuntimeStatus] = useState<LocalRuntimeStatus | null>(null);
 
   const [agentOpen, setAgentOpen] = useState(true);
-  const [agentMode, setAgentMode] = useState<AgentMode>('ask');
+  const [agentMode, setAgentMode] = useState<AgentMode>('build');
+  const [autoSave, setAutoSave] = useState(false);
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<MessageRecord[]>([]);
@@ -265,6 +266,44 @@ export const App: React.FC = () => {
       } else if (event.type === 'patch_proposed' || event.type === 'patch_updated') {
         setProposals((prev) => [event.proposal, ...prev.filter((p) => p.id !== event.proposal.id)]);
         setReviewingProposal((cur) => (cur?.id === event.proposal.id ? event.proposal : cur));
+        // If Malvek auto-applied a patch to disk, immediately refresh open editor buffers so Monaco updates live!
+        if (event.type === 'patch_updated' && (event.proposal.status === 'applied' || event.proposal.status === 'partially_applied')) {
+          const ws = workspaceRef.current;
+          if (ws) {
+            for (const f of event.proposal.files) {
+              if (f.kind === 'delete') {
+                setBuffers((prev) => prev.filter((b) => b.relativePath !== f.relativePath));
+              } else {
+                void ipc.readFile(ws.id, f.relativePath).then((disk) => {
+                  setBuffers((prev) => {
+                    const exists = prev.some((b) => b.relativePath === f.relativePath);
+                    if (exists) {
+                      return prev.map((b) =>
+                        b.relativePath === f.relativePath
+                          ? { ...b, content: disk.content, contentHash: disk.hash, diskHash: disk.hash, isDirty: false, version: b.version + 1, externalChangeDetected: false }
+                          : b
+                      );
+                    }
+                    return [
+                      ...prev,
+                      {
+                        relativePath: disk.relativePath,
+                        content: disk.content,
+                        version: 1,
+                        contentHash: disk.hash,
+                        diskHash: disk.hash,
+                        isDirty: false,
+                        language: disk.language,
+                        externalChangeDetected: false,
+                        diskContentOnConflict: null
+                      }
+                    ];
+                  });
+                }).catch(() => {});
+              }
+            }
+          }
+        }
       } else if (event.type === 'task_started' || event.type === 'task_finished') {
         setTaskRuns((prev) => [event.task, ...prev.filter((t) => t.id !== event.task.id)]);
       } else if (event.type === 'task_output') {
@@ -650,8 +689,30 @@ export const App: React.FC = () => {
         await loadSession(res.sessionId);
         const nextSessions = await ipc.listSessions(workspace.id);
         setSessions(nextSessions);
-        if (res.proposals[0]) {
-          setReviewingProposal(res.proposals[0]);
+        if (res.proposals.length > 0) {
+          const appliedPaths: string[] = [];
+          let pendingProposal: PatchProposal | null = null;
+          for (const p of res.proposals) {
+            if (p.status === 'applied' || p.status === 'partially_applied') {
+              for (const f of p.files) {
+                if (f.kind !== 'delete') appliedPaths.push(f.relativePath);
+              }
+            } else if (p.status === 'pending' || p.status === 'conflict') {
+              pendingProposal = p;
+            }
+          }
+          if (appliedPaths.length > 0) {
+            await syncBuffersFromDiskPaths(appliedPaths);
+            // Open first modified/created file if nothing is open or it's newly created
+            const firstApplied = appliedPaths[0]!;
+            if (!activePath || !buffersRef.current.some((b) => b.relativePath === firstApplied)) {
+              await openFile(firstApplied);
+            }
+            showToast(`Malvek applied edits to ${appliedPaths.length} file(s). Click Undo anytime to revert.`);
+          }
+          if (pendingProposal) {
+            setReviewingProposal(pendingProposal);
+          }
         }
         await refreshWorkspaceData(workspace);
       } catch (err) {
@@ -674,11 +735,35 @@ export const App: React.FC = () => {
       excludedFiles,
       attachedImages,
       diagnostics,
+      activePath,
+      openFile,
+      syncBuffersFromDiskPaths,
       loadSession,
       refreshWorkspaceData,
       showToast
     ]
   );
+
+  // Auto-save dirty buffers cleanly after 900ms idle when enabled
+  useEffect(() => {
+    if (!autoSave || !workspace) return;
+    const dirtyPaths = buffers.filter((b) => b.isDirty && !b.externalChangeDetected).map((b) => b.relativePath);
+    if (dirtyPaths.length === 0) return;
+    const timer = setTimeout(() => {
+      for (const rel of dirtyPaths) {
+        void handleSaveBuffer(rel);
+      }
+    }, 900);
+    return () => clearTimeout(timer);
+  }, [autoSave, workspace?.id, buffers, handleSaveBuffer]);
+
+  const handleSaveAllBuffers = useCallback(async () => {
+    const dirty = buffersRef.current.filter((b) => b.isDirty);
+    for (const b of dirty) {
+      await handleSaveBuffer(b.relativePath);
+    }
+    if (dirty.length > 0) showToast(`Saved ${dirty.length} file(s).`);
+  }, [handleSaveBuffer, showToast]);
 
   const handleOpenFolderDialog = useCallback(async () => {
     const dir = await ipc.selectFolder();
@@ -714,16 +799,22 @@ export const App: React.FC = () => {
       } else if (mod && !e.shiftKey && key === 'k') {
         e.preventDefault();
         if (activePath) setInlineEditOpen((v) => !v);
+      } else if (mod && e.shiftKey && key === 's') {
+        e.preventDefault();
+        void handleSaveAllBuffers();
       } else if (mod && !e.shiftKey && key === 's') {
         if (activePath) {
           e.preventDefault();
           void handleSaveBuffer(activePath);
         }
+      } else if (e.altKey && !mod && key === 'z') {
+        e.preventDefault();
+        void handleUpdatePreferences({ wordWrap: !preferences.wordWrap });
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [activePath, handleSaveBuffer]);
+  }, [activePath, handleSaveBuffer, handleSaveAllBuffers, handleUpdatePreferences, preferences.wordWrap]);
 
   const workspaceFiles = useMemo(() => flattenFileTree(tree), [tree]);
 
@@ -1054,8 +1145,12 @@ export const App: React.FC = () => {
             fontSize={preferences.fontSize}
             tabSize={preferences.tabSize}
             wordWrap={preferences.wordWrap}
+            autoSave={autoSave}
             minimap={minimapEnabled}
             vimMode={preferences.vimMode}
+            onToggleWordWrap={() => void handleUpdatePreferences({ wordWrap: !preferences.wordWrap })}
+            onToggleAutoSave={() => setAutoSave((v) => !v)}
+            onSaveAllBuffers={() => void handleSaveAllBuffers()}
             buffers={buffers}
             activePath={activePath}
             splitPath={splitPath}
@@ -1212,6 +1307,46 @@ export const App: React.FC = () => {
               style={{ width: rightWidth }}
               agentName={preferences.branding.agentName}
               workspaceId={workspace?.id ?? null}
+              activeFilePath={activePath}
+              autoApplyEdits={Boolean(workspace?.approvalMode === 'workspace-automation' && workspace?.autoApproveEdits)}
+              onToggleAutoApplyEdits={(enabled) => {
+                if (!workspace) return;
+                void ipc
+                  .updateWorkspaceSettings({
+                    workspaceId: workspace.id,
+                    approvalMode: enabled ? 'workspace-automation' : 'review-before-apply',
+                    autoApproveEdits: enabled
+                  })
+                  .then((updated) => {
+                    setWorkspace(updated);
+                    showToast(
+                      enabled
+                        ? 'Auto-Apply enabled: Malvek writes edits directly to files (always undoable).'
+                        : 'Diff Review enabled: preview and approve hunks before writing.'
+                    );
+                  });
+              }}
+              onApplyCodeSnippet={async (code, targetPath) => {
+                if (!workspace) return;
+                const rel = targetPath || activePath;
+                if (!rel) return;
+                const exists = buffersRef.current.some((b) => b.relativePath === rel);
+                if (!exists) {
+                  try {
+                    await openFile(rel);
+                  } catch {
+                    await ipc.createFile(workspace.id, rel, false, code);
+                    await refreshWorkspaceData(workspace);
+                    await openFile(rel);
+                    showToast(`Created ${rel} from code block.`);
+                    return;
+                  }
+                } else {
+                  setActivePath(rel);
+                }
+                handleChangeBuffer(rel, code);
+                showToast(`Applied snippet to ${rel} (press Ctrl+S to save or Ctrl+Z to undo).`);
+              }}
               mode={agentMode}
               onModeChange={setAgentMode}
               profiles={profiles}

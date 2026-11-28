@@ -13,12 +13,83 @@ import { normalizeRelativePath, resolveWorkspacePath, sha256, WorkspaceFileSyste
 import { CheckpointEntry, CheckpointRecord, HexwrightStorage } from '@hexwright/storage';
 import { OpenBufferInput } from './contextAssembler.js';
 
+export interface SearchReplaceBlock {
+  search: string;
+  replace: string;
+  replaceAll?: boolean;
+}
+
 export interface ProposedEditInput {
   relativePath: string;
   kind?: 'modify' | 'create' | 'delete';
   baseContentOverride?: string | null;
   content?: string;
   unifiedDiff?: string;
+  searchReplaces?: SearchReplaceBlock[];
+}
+
+function applySearchReplaceBlocks(
+  originalContent: string,
+  blocks: SearchReplaceBlock[],
+  relativePath: string
+): string {
+  const usesCrlf = originalContent.includes('\r\n');
+  let working = originalContent.replace(/\r\n/g, '\n');
+
+  for (let i = 0; i < blocks.length; i++) {
+    const blk = blocks[i]!;
+    const normSearch = blk.search.replace(/\r\n/g, '\n');
+    const normReplace = blk.replace.replace(/\r\n/g, '\n');
+
+    if (!normSearch) {
+      throw new HexwrightError(
+        'VALIDATION_ERROR',
+        `Search block #${i + 1} for "${relativePath}" cannot be empty.`
+      );
+    }
+
+    // 1. Exact match
+    if (working.includes(normSearch)) {
+      if (blk.replaceAll) {
+        working = working.split(normSearch).join(normReplace);
+      } else {
+        const idx = working.indexOf(normSearch);
+        working = working.slice(0, idx) + normReplace + working.slice(idx + normSearch.length);
+      }
+      continue;
+    }
+
+    // 2. Line-trimmed whitespace-tolerant match (handles minor indentation differences cleanly)
+    const origLines = working.split('\n');
+    const searchLines = normSearch.split('\n');
+    let matchStart = -1;
+    for (let lineIdx = 0; lineIdx <= origLines.length - searchLines.length; lineIdx++) {
+      let ok = true;
+      for (let j = 0; j < searchLines.length; j++) {
+        if ((origLines[lineIdx + j] ?? '').trim() !== (searchLines[j] ?? '').trim()) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        matchStart = lineIdx;
+        break;
+      }
+    }
+
+    if (matchStart >= 0) {
+      origLines.splice(matchStart, searchLines.length, ...normReplace.split('\n'));
+      working = origLines.join('\n');
+      continue;
+    }
+
+    throw new HexwrightError(
+      'FILE_CONFLICT',
+      `Could not find target snippet in "${relativePath}" for edit block #${i + 1}. Call read_file to inspect exact current lines before retrying.`
+    );
+  }
+
+  return usesCrlf ? working.replace(/\n/g, '\r\n') : working;
 }
 
 export interface ApplyProposalResult {
@@ -137,7 +208,16 @@ export class PatchEngine {
       let proposedContent = edit.content ?? '';
       let kind: FilePatch['kind'] = edit.kind ?? (existed ? 'modify' : 'create');
 
-      if (edit.unifiedDiff && edit.content === undefined) {
+      if (edit.searchReplaces && edit.searchReplaces.length > 0 && edit.content === undefined) {
+        if (!existed) {
+          throw new HexwrightError(
+            'VALIDATION_ERROR',
+            `Cannot apply search/replace edit to non-existent file "${rel}". Use write_file to create it first.`
+          );
+        }
+        proposedContent = applySearchReplaceBlocks(originalContent, edit.searchReplaces, rel);
+        kind = 'modify';
+      } else if (edit.unifiedDiff && edit.content === undefined) {
         const applied = applyUnifiedDiff(originalContent, edit.unifiedDiff);
         if (applied === false) {
           throw new HexwrightError(

@@ -20,15 +20,19 @@ import { HexwrightStorage } from '@hexwright/storage';
 import { ContextAssembler } from './contextAssembler.js';
 import { PatchEngine, ProposedEditInput } from './patchEngine.js';
 
-const MAX_AGENT_TURNS = 8;
+const MAX_AGENT_TURNS = 16;
 
 const MALVEK_TOOLS: ToolDefinition[] = [
   {
     name: 'read_file',
-    description: 'Read a file inside the current workspace (uses unsaved editor buffer if open).',
+    description: 'Read a file inside the current workspace (uses unsaved editor buffer if open). Optionally specify 1-based start_line and end_line.',
     parameters: {
       type: 'object',
-      properties: { path: { type: 'string', description: 'Workspace-relative path' } },
+      properties: {
+        path: { type: 'string', description: 'Workspace-relative path' },
+        start_line: { type: 'integer', description: 'Optional 1-based start line' },
+        end_line: { type: 'integer', description: 'Optional 1-based end line (inclusive)' }
+      },
       required: ['path']
     }
   },
@@ -42,16 +46,59 @@ const MALVEK_TOOLS: ToolDefinition[] = [
   },
   {
     name: 'search_files',
-    description: 'Search text across workspace files.',
+    description: 'Search literal text or regex across workspace files.',
     parameters: {
       type: 'object',
-      properties: { query: { type: 'string', description: 'Literal text query' } },
+      properties: {
+        query: { type: 'string', description: 'Search text or regular expression' },
+        regex: { type: 'boolean', description: 'Interpret query as a regular expression' }
+      },
       required: ['query']
     }
   },
   {
+    name: 'edit_file',
+    description: 'Perform a surgical search-and-replace edit in an existing workspace file without rewriting the whole file. Preferred for targeted edits.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Workspace-relative file path' },
+        old_string: { type: 'string', description: 'Exact existing code snippet to replace (include 2-3 surrounding lines for uniqueness)' },
+        new_string: { type: 'string', description: 'Replacement code snippet' },
+        replace_all: { type: 'boolean', description: 'Replace every occurrence of old_string in the file' },
+        summary: { type: 'string', description: 'Short explanation of this edit' }
+      },
+      required: ['path', 'old_string', 'new_string']
+    }
+  },
+  {
+    name: 'write_file',
+    description: 'Create a new file (auto-creating parent directories) or replace an entire small file.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Workspace-relative file path' },
+        content: { type: 'string', description: 'Complete raw file contents (no line numbers)' },
+        summary: { type: 'string', description: 'Short explanation of the created or updated file' }
+      },
+      required: ['path', 'content']
+    }
+  },
+  {
+    name: 'delete_file',
+    description: 'Delete a file inside the workspace (checkpointed and undoable).',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Workspace-relative file path to delete' },
+        summary: { type: 'string', description: 'Short reason for deleting this file' }
+      },
+      required: ['path']
+    }
+  },
+  {
     name: 'propose_patch',
-    description: 'Propose a multi-file edit to workspace files. Provide complete updated file contents for each modified/created file.',
+    description: 'Atomically propose a multi-file edit across several workspace files in one transaction.',
     parameters: {
       type: 'object',
       properties: {
@@ -136,8 +183,10 @@ Mode: BUILD (text-only patch proposal mode — native tool calling is unavailabl
 
   return `${base}
 Mode: BUILD.
-- Inspect files with read_file/search_files/list_files as needed.
-- Propose multi-file code changes using the \`propose_patch\` tool with complete, clean file contents (preserve unrelated user edits!).
+- Inspect files with read_file (supports start_line/end_line), search_files (supports regex), and list_files as needed.
+- To modify an existing file, prefer \`edit_file\` (surgical search-and-replace) so unrelated lines stay untouched.
+- To create a new file or rewrite a small file, use \`write_file\`. To delete a file, use \`delete_file\`. To edit multiple files in one atomic transaction, use \`propose_patch\`.
+- Always preserve unrelated user edits and never include line-number prefixes in file contents.
 - Verify changes using \`run_task\` when authorized. Always report the actual captured command output and exit code; never claim a test passed without executing it.`;
 }
 
@@ -364,14 +413,16 @@ export class MalvekAgent {
         }
 
         if (turnToolCalls.length === 0) {
-          // If Build mode & text-only model (or model emitted text patch block), parse reviewable patches!
-          if (request.mode === 'build' && turnText.trim().length > 0) {
+          // If Build mode & text-only model (or model emitted a code/diff/SEARCH-REPLACE patch block), parse reviewable patches!
+          if (request.mode === 'build' && turnText.trim().length > 0 && workspace.approvalMode !== 'read-only') {
             const parsedEdits = parseTextOnlyPatchProposals(turnText);
             if (parsedEdits.length > 0) {
               const editInputs: ProposedEditInput[] = parsedEdits.map((e) =>
                 e.mode === 'unified-diff'
                   ? { relativePath: e.relativePath, unifiedDiff: e.content }
-                  : { relativePath: e.relativePath, content: e.content }
+                  : e.mode === 'search-replace' && e.searchReplaces
+                    ? { relativePath: e.relativePath, searchReplaces: e.searchReplaces }
+                    : { relativePath: e.relativePath, content: e.content }
               );
               const proposal = await this.patchEngine.createProposal({
                 runId: run.id,
@@ -384,6 +435,25 @@ export class MalvekAgent {
               });
               proposals.push(proposal);
               this.emitEvent({ type: 'patch_proposed', proposal });
+
+              if (workspace.approvalMode === 'workspace-automation' && workspace.autoApproveEdits) {
+                persistAndEmitRun({ status: 'applying' });
+                const applied = await this.patchEngine.applyProposal({
+                  proposalId: proposal.id,
+                  workspaceRoot: workspace.rootPath,
+                  openBuffers: request.openBuffers
+                });
+                const pIdx = proposals.findIndex((p) => p.id === applied.proposal.id);
+                if (pIdx >= 0) proposals[pIdx] = applied.proposal;
+                this.emitEvent({ type: 'patch_updated', proposal: applied.proposal });
+                persistAndEmitRun({
+                  status: applied.conflicts.length > 0 ? 'awaiting_approval' : 'completed',
+                  usage: accumulatedUsage,
+                  finishedAt: new Date().toISOString()
+                });
+                break;
+              }
+
               persistAndEmitRun({
                 status: 'awaiting_approval',
                 usage: accumulatedUsage,
@@ -565,6 +635,84 @@ export class MalvekAgent {
       this.emitEvent({ type: 'run_tool_call', runId: ctx.run.id, toolCall: { ...ctx.logEntry } });
     };
 
+    const commitProposalEdits = async (summary: string, edits: ProposedEditInput[]): Promise<string> => {
+      if (ctx.workspace.approvalMode === 'read-only') {
+        this.storage.recordApprovalDecision(ctx.run.id, null, 'denied', 'read-only-policy');
+        saveLog('denied', 'Workspace is in read-only mode; file edits denied.');
+        return JSON.stringify({
+          status: 'denied',
+          reason: 'Workspace approval mode is read-only. Do not modify files.'
+        });
+      }
+
+      const proposal = await this.patchEngine.createProposal({
+        runId: ctx.run.id,
+        workspaceId: ctx.workspace.id,
+        workspaceRoot: ctx.workspace.rootPath,
+        summary,
+        source: 'tool_call',
+        edits,
+        openBuffers: ctx.request.openBuffers
+      });
+      ctx.proposals.push(proposal);
+      this.emitEvent({ type: 'patch_proposed', proposal });
+
+      if (ctx.workspace.approvalMode === 'workspace-automation' && ctx.workspace.autoApproveEdits) {
+        ctx.onStatusChange('applying');
+        const applied = await this.patchEngine.applyProposal({
+          proposalId: proposal.id,
+          workspaceRoot: ctx.workspace.rootPath,
+          openBuffers: ctx.request.openBuffers
+        });
+        const pIdx = ctx.proposals.findIndex((p) => p.id === applied.proposal.id);
+        if (pIdx >= 0) ctx.proposals[pIdx] = applied.proposal;
+        this.emitEvent({ type: 'patch_updated', proposal: applied.proposal });
+        if (applied.conflicts.length > 0) {
+          saveLog('pending', `Conflict detected on ${applied.conflicts.map((c) => c.relativePath).join(', ')}`);
+          ctx.markPausedForApproval();
+          return JSON.stringify({
+            status: 'conflict',
+            proposalId: proposal.id,
+            conflicts: applied.conflicts.map((c) => c.relativePath)
+          });
+        }
+        for (const af of applied.appliedFiles) {
+          const idx = ctx.request.openBuffers.findIndex((b) => normalizeRelativePath(b.relativePath) === af.relativePath);
+          if (af.deleted) {
+            if (idx >= 0) ctx.request.openBuffers.splice(idx, 1);
+          } else if (idx >= 0) {
+            ctx.request.openBuffers[idx] = {
+              relativePath: af.relativePath,
+              content: af.content,
+              version: ctx.request.openBuffers[idx]!.version + 1,
+              isDirty: false
+            };
+          } else {
+            ctx.request.openBuffers.push({
+              relativePath: af.relativePath,
+              content: af.content,
+              version: 1,
+              isDirty: false
+            });
+          }
+        }
+        saveLog('approved', `Auto-applied ${ctx.tc.name} (${applied.appliedFiles.map((f) => f.relativePath).join(', ')})`);
+        return JSON.stringify({
+          status: 'applied',
+          proposalId: proposal.id,
+          files: applied.appliedFiles.map((f) => f.relativePath)
+        });
+      }
+
+      saveLog('pending', `Proposed patch ${proposal.id} awaiting developer diff review`);
+      ctx.markPausedForApproval();
+      return JSON.stringify({
+        status: 'awaiting_approval',
+        proposalId: proposal.id,
+        message: 'Patch presented to developer for diff review.'
+      });
+    };
+
     try {
       if (ctx.tc.name === 'read_file') {
         const rel = normalizeRelativePath(String(args.path ?? ''));
@@ -575,8 +723,15 @@ export class MalvekAgent {
         } else {
           content = (await this.fs.readFile(ctx.workspace.rootPath, rel)).content;
         }
-        saveLog('executed', `Read ${rel} (${content.length} chars)`);
-        return JSON.stringify({ path: rel, content });
+        const allLines = content.split(/\r?\n/);
+        const startLine = args.start_line ? Math.max(1, Number(args.start_line)) : 1;
+        const endLine = args.end_line ? Math.min(allLines.length, Number(args.end_line)) : allLines.length;
+        const slice =
+          args.start_line || args.end_line
+            ? allLines.slice(startLine - 1, endLine).join('\n')
+            : content;
+        saveLog('executed', `Read ${rel} (L${startLine}-${endLine}, ${slice.length} chars)`);
+        return JSON.stringify({ path: rel, totalLines: allLines.length, startLine, endLine, content: slice });
       }
 
       if (ctx.tc.name === 'list_files') {
@@ -590,23 +745,43 @@ export class MalvekAgent {
       if (ctx.tc.name === 'search_files') {
         const query = String(args.query ?? '');
         const matches = await this.fs.searchProject(ctx.workspace.rootPath, query, {
-          maxResults: 50,
+          regex: Boolean(args.regex),
+          maxResults: 60,
           excludedPaths: ctx.workspace.excludedPaths
         });
         saveLog('executed', `Found ${matches.length} match(es) for "${query}"`);
         return JSON.stringify({ matches });
       }
 
-      if (ctx.tc.name === 'propose_patch') {
-        if (ctx.workspace.approvalMode === 'read-only') {
-          this.storage.recordApprovalDecision(ctx.run.id, null, 'denied', 'read-only-policy');
-          saveLog('denied', 'Workspace is in read-only mode; file edits denied.');
-          return JSON.stringify({
-            status: 'denied',
-            reason: 'Workspace approval mode is read-only. Do not modify files.'
-          });
-        }
+      if (ctx.tc.name === 'edit_file') {
+        const rel = String(args.path ?? '');
+        const oldStr = String(args.old_string ?? '');
+        const newStr = String(args.new_string ?? '');
+        const replaceAll = Boolean(args.replace_all);
+        const summary = String(args.summary ?? `Edit ${rel}`);
+        return await commitProposalEdits(summary, [
+          {
+            relativePath: rel,
+            kind: 'modify',
+            searchReplaces: [{ search: oldStr, replace: newStr, replaceAll }]
+          }
+        ]);
+      }
 
+      if (ctx.tc.name === 'write_file') {
+        const rel = String(args.path ?? '');
+        const content = args.content !== undefined ? String(args.content) : '';
+        const summary = String(args.summary ?? `Write ${rel}`);
+        return await commitProposalEdits(summary, [{ relativePath: rel, content }]);
+      }
+
+      if (ctx.tc.name === 'delete_file') {
+        const rel = String(args.path ?? '');
+        const summary = String(args.summary ?? `Delete ${rel}`);
+        return await commitProposalEdits(summary, [{ relativePath: rel, kind: 'delete', content: '' }]);
+      }
+
+      if (ctx.tc.name === 'propose_patch') {
         const rawEdits = Array.isArray(args.edits) ? (args.edits as Array<Record<string, unknown>>) : [];
         const edits: ProposedEditInput[] = rawEdits.map((e) => ({
           relativePath: String(e.path ?? ''),
@@ -614,64 +789,7 @@ export class MalvekAgent {
           content: e.content !== undefined ? String(e.content) : ''
         }));
         const summary = String(args.summary ?? 'Proposed multi-file patch');
-        const proposal = await this.patchEngine.createProposal({
-          runId: ctx.run.id,
-          workspaceId: ctx.workspace.id,
-          workspaceRoot: ctx.workspace.rootPath,
-          summary,
-          source: 'tool_call',
-          edits,
-          openBuffers: ctx.request.openBuffers
-        });
-        ctx.proposals.push(proposal);
-        this.emitEvent({ type: 'patch_proposed', proposal });
-
-        if (ctx.workspace.approvalMode === 'workspace-automation' && ctx.workspace.autoApproveEdits) {
-          ctx.onStatusChange('applying');
-          const applied = await this.patchEngine.applyProposal({
-            proposalId: proposal.id,
-            workspaceRoot: ctx.workspace.rootPath,
-            openBuffers: ctx.request.openBuffers
-          });
-          const pIdx = ctx.proposals.findIndex((p) => p.id === applied.proposal.id);
-          if (pIdx >= 0) ctx.proposals[pIdx] = applied.proposal;
-          this.emitEvent({ type: 'patch_updated', proposal: applied.proposal });
-          if (applied.conflicts.length > 0) {
-            saveLog('pending', `Conflict detected on ${applied.conflicts.map((c) => c.relativePath).join(', ')}`);
-            ctx.markPausedForApproval();
-            return JSON.stringify({
-              status: 'conflict',
-              proposalId: proposal.id,
-              conflicts: applied.conflicts.map((c) => c.relativePath)
-            });
-          }
-          // Update in-memory openBuffers view for subsequent tools in this run
-          for (const af of applied.appliedFiles) {
-            const idx = ctx.request.openBuffers.findIndex((b) => normalizeRelativePath(b.relativePath) === af.relativePath);
-            if (idx >= 0) {
-              ctx.request.openBuffers[idx] = {
-                relativePath: af.relativePath,
-                content: af.content,
-                version: ctx.request.openBuffers[idx]!.version + 1,
-                isDirty: false
-              };
-            }
-          }
-          saveLog('approved', `Auto-applied patch ${proposal.id} (${applied.appliedFiles.length} files)`);
-          return JSON.stringify({
-            status: 'applied',
-            proposalId: proposal.id,
-            files: applied.appliedFiles.map((f) => f.relativePath)
-          });
-        }
-
-        saveLog('pending', `Proposed patch ${proposal.id} awaiting developer diff review`);
-        ctx.markPausedForApproval();
-        return JSON.stringify({
-          status: 'awaiting_approval',
-          proposalId: proposal.id,
-          message: 'Patch presented to developer for diff review.'
-        });
+        return await commitProposalEdits(summary, edits);
       }
 
       if (ctx.tc.name === 'run_task') {
