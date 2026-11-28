@@ -1,0 +1,35 @@
+{
+  appId: 'dev.hexwright.ide',
+  productName: 'Hexwright',
+  copyright: 'Copyright © 2026 Hexwright Contributors',
+  directories: {
+    output: '../../release'
+  },
+  asar: true,
+  asarUnpack: [
+    'node_modules/@lydell/node-pty*/**/*',
+    'node_modules/typescript/**/*'
+  ],
+  files: [
+    'dist/**/*',
+    'package.json'
+  ],
+  win: {
+    target: [
+      {
+        target: 'nsis',
+        arch: ['x64']
+      }
+    ],
+    signAndEditExecutable: false,
+    artifactName: 'Hexwright-Setup-${version}-${arch}.${ext}'
+  },
+  nsis: {
+    oneClick: false,
+    allowToChangeInstallationDirectory: true,
+    perMachine: false,
+    createDesktopShortcut: true,
+    createStartMenuShortcut: true,
+    shortcutName: 'Hexwright'
+  }
+}
