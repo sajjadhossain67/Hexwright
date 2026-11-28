@@ -16,6 +16,7 @@ import { OpenBufferInput } from './contextAssembler.js';
 export interface ProposedEditInput {
   relativePath: string;
   kind?: 'modify' | 'create' | 'delete';
+  baseContentOverride?: string | null;
   content?: string;
   unifiedDiff?: string;
 }
@@ -121,7 +122,10 @@ export class PatchEngine {
 
       let originalContent = '';
       let existed = false;
-      if (openBuf) {
+      if (edit.baseContentOverride !== undefined) {
+        originalContent = edit.baseContentOverride ?? '';
+        existed = edit.baseContentOverride !== null;
+      } else if (openBuf) {
         originalContent = openBuf.content;
         existed = true;
       } else if (fsSync.existsSync(absPath)) {

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Command,
   FolderOpen,
+  Inbox,
   Maximize2,
   Moon,
   PanelRight,
@@ -45,6 +46,7 @@ import { MalvekPanel } from './components/MalvekPanel';
 import { SettingsModal } from './components/SettingsModal';
 import { CommandPalette, PaletteAction } from './components/CommandPalette';
 import { QuickOpenModal } from './components/QuickOpenModal';
+import { AgentManagerModal } from './components/AgentManagerModal';
 
 function flattenFileTree(nodes: FileNode[]): string[] {
   const out: string[] = [];
@@ -112,6 +114,7 @@ export const App: React.FC = () => {
   const [recoveryInterruptedRuns, setRecoveryInterruptedRuns] = useState<RunRecord[]>([]);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [agentManagerOpen, setAgentManagerOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'models' | 'local' | 'workspace' | 'appearance'>('models');
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [vimStatus, setVimStatus] = useState<string | null>(null);
@@ -698,6 +701,7 @@ export const App: React.FC = () => {
   const paletteActions: PaletteAction[] = useMemo(
     () => [
       { id: 'quick-open', category: 'Navigation', label: 'Quick Open File...', shortcut: 'Ctrl+P', run: () => setQuickOpenMode('files') },
+      { id: 'agent-manager', category: 'Workflows', label: 'Open Agent Manager (Inbox, Artifacts, Browser, Jobs, MCP)', run: () => setAgentManagerOpen(true) },
       { id: 'symbol-outline', category: 'Navigation', label: 'Go to Symbol in Editor...', shortcut: 'Ctrl+Shift+O', run: () => setQuickOpenMode('symbols') },
       { id: 'inline-edit', category: preferences.branding.agentName, label: 'Inline Edit Selection', shortcut: 'Ctrl+K', run: () => activePath && setInlineEditOpen(true) },
       {
@@ -849,6 +853,9 @@ export const App: React.FC = () => {
               <WifiOff size={11} /> Offline Mode
             </span>
           )}
+          <button type="button" className="hw-btn" onClick={() => setAgentManagerOpen(true)} data-testid="btn-agent-manager">
+            <Inbox size={12} /> Inbox
+          </button>
           <button
             type="button"
             className="hw-btn"
@@ -1076,6 +1083,19 @@ export const App: React.FC = () => {
               const buf = buffersRef.current.find((b) => b.relativePath === rel);
               return ipc.getHover(workspace.id, rel, line, col, buf?.content);
             }}
+            onRequestInlineComplete={async (rel, content, bufferVersion, line, column) => {
+              if (!workspace || (!selectedProfileId && !preferences.inlineProviderProfileId)) return null;
+              return ipc.inlineComplete({
+                workspaceId: workspace.id,
+                relativePath: rel,
+                content,
+                bufferVersion,
+                line,
+                column,
+                providerProfileId: preferences.inlineProviderProfileId ?? selectedProfileId,
+                modelId: preferences.inlineModelId ?? (selectedModelId || null)
+              });
+            }}
             recentWorkspaces={recentWorkspaces}
             onOpenRecentWorkspace={(rootPath) => void openWorkspaceByPath(rootPath)}
             onOpenFolder={() => void handleOpenFolderDialog()}
@@ -1112,6 +1132,14 @@ export const App: React.FC = () => {
             taskRuns={taskRuns}
             diagnostics={diagnostics}
             onJumpToDiagnostic={(d) => void openFile(d.relativePath, d.startLine, d.startColumn)}
+            onSendToMalvek={(text, focusPath) => {
+              setAgentOpen(true);
+              setAgentMode('build');
+              setPrompt(text);
+              if (focusPath && !pinnedFiles.includes(focusPath)) {
+                setPinnedFiles((prev) => [...prev, focusPath]);
+              }
+            }}
             onRunTask={async (taskId, customCmd) => {
               if (!workspace) return;
               if (taskId) {
@@ -1226,6 +1254,13 @@ export const App: React.FC = () => {
             onRejectProposal={async (id) => {
               await ipc.rejectPatch(id);
             }}
+            onForkAtMessage={async (messageId) => {
+              if (!activeSessionId || !workspace) return;
+              const forked = await ipc.forkSession(activeSessionId, messageId);
+              setSessions(await ipc.listSessions(workspace.id));
+              await loadSession(forked.id);
+              showToast(`Forked conversation into "${forked.title}".`);
+            }}
             onCollapse={() => setAgentOpen(false)}
             recoveryInterruptedRuns={recoveryInterruptedRuns}
           />
@@ -1297,6 +1332,20 @@ export const App: React.FC = () => {
       />
 
       <CommandPalette open={paletteOpen} actions={paletteActions} onClose={() => setPaletteOpen(false)} />
+
+      <AgentManagerModal
+        open={agentManagerOpen}
+        workspace={workspace}
+        profiles={profiles}
+        selectedProfileId={selectedProfileId}
+        selectedModelId={selectedModelId}
+        onClose={() => setAgentManagerOpen(false)}
+        onAfterApplyTask={async () => {
+          if (workspace) {
+            await syncBuffersFromDiskPaths(buffersRef.current.map((b) => b.relativePath));
+          }
+        }}
+      />
     </div>
   );
 };

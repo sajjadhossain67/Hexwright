@@ -20,12 +20,12 @@
     "@hexwright/runtime": "1.0.0",
     "@hexwright/storage": "1.0.0",
     "@lydell/node-pty": "^1.2.0-beta.18",
+    "playwright-core": "^1.52.0",
     "typescript": "^5.8.3"
   },
   "devDependencies": {
     "electron": "^35.2.1",
     "electron-builder": "^26.0.12",
-    "esbuild": "^0.25.2",
-    "playwright-core": "^1.52.0"
+    "esbuild": "^0.25.2"
   }
 }

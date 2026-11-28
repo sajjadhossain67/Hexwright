@@ -76,6 +76,7 @@ interface EditorPaneProps {
   onSelectionChange: (sel: EditorSelection | null) => void;
   onGoToDefinition: (relativePath: string, line: number, column: number) => void;
   onRequestHover: (relativePath: string, line: number, column: number) => Promise<HoverInfo | null>;
+  onRequestInlineComplete: (relativePath: string, content: string, bufferVersion: number, line: number, column: number) => Promise<{ suggestion: string; stale: boolean } | null>;
   recentWorkspaces: WorkspaceSettings[];
   onOpenRecentWorkspace: (rootPath: string) => void;
   onOpenFolder: () => void;
@@ -128,6 +129,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   onSelectionChange,
   onGoToDefinition,
   onRequestHover,
+  onRequestInlineComplete,
   recentWorkspaces,
   onOpenRecentWorkspace,
   onOpenFolder,
@@ -278,11 +280,47 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       })
     );
 
+    const inlineProvider = monaco.languages.registerInlineCompletionsProvider(['typescript', 'javascript', 'json', 'markdown'], {
+      provideInlineCompletions: async (model, position, _context, token) => {
+        const curPath = activePathRef.current;
+        if (!curPath) return { items: [] };
+        const startVersion = model.getVersionId();
+        await new Promise((r) => setTimeout(r, 320));
+        if (token.isCancellationRequested || model.getVersionId() !== startVersion) {
+          return { items: [] };
+        }
+        try {
+          const res = await onRequestInlineComplete(
+            curPath,
+            model.getValue(),
+            startVersion,
+            position.lineNumber,
+            position.column
+          );
+          if (!res || res.stale || !res.suggestion || token.isCancellationRequested || model.getVersionId() !== startVersion) {
+            return { items: [] };
+          }
+          return {
+            items: [
+              {
+                insertText: res.suggestion,
+                range: new monaco.Range(position.lineNumber, position.column, position.lineNumber, position.column)
+              }
+            ]
+          };
+        } catch {
+          return { items: [] };
+        }
+      },
+      freeInlineCompletions: () => {}
+    });
+
     return () => {
       changeSub.dispose();
       posSub.dispose();
       selSub.dispose();
       for (const hp of hoverProviders) hp.dispose();
+      inlineProvider.dispose();
       ed.dispose();
       editorRef.current = null;
     };

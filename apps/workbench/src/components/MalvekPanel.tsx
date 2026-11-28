@@ -68,6 +68,7 @@ interface MalvekPanelProps {
   onApplyProposal: (proposalId: string) => Promise<void>;
   onUndoProposal: (proposalId: string) => Promise<void>;
   onRejectProposal: (proposalId: string) => Promise<void>;
+  onForkAtMessage: (messageId: string) => Promise<void>;
   onCollapse: () => void;
   recoveryInterruptedRuns: RunRecord[];
 }
@@ -112,6 +113,7 @@ export const MalvekPanel: React.FC<MalvekPanelProps> = ({
   onApplyProposal,
   onUndoProposal,
   onRejectProposal,
+  onForkAtMessage,
   onCollapse,
   recoveryInterruptedRuns
 }) => {
@@ -295,8 +297,21 @@ export const MalvekPanel: React.FC<MalvekPanelProps> = ({
 
         {messages.map((m) => (
           <div key={m.id} className={`hw-msg ${m.role === 'user' ? 'hw-msg-user' : ''}`} data-testid={`chat-msg-${m.role}`}>
-            <div style={{ fontSize: 10.5, fontWeight: 650, color: 'var(--hw-text-muted)', marginBottom: 4, textTransform: 'uppercase' }}>
-              {m.role === 'user' ? 'You' : agentName}
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
+              <span style={{ fontSize: 10.5, fontWeight: 650, color: 'var(--hw-text-muted)', textTransform: 'uppercase' }}>
+                {m.role === 'user' ? 'You' : agentName}
+              </span>
+              {activeSessionId && (
+                <button
+                  type="button"
+                  className="hw-btn hw-btn-ghost"
+                  style={{ height: 18, fontSize: 10, padding: '0 5px' }}
+                  title="Fork conversation from this turn"
+                  onClick={() => void onForkAtMessage(m.id)}
+                >
+                  Fork here
+                </button>
+              )}
             </div>
             <div>{m.content}</div>
             {m.citations.length > 0 && (

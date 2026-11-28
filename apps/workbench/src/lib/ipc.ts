@@ -1,5 +1,11 @@
 import {
   AppPreferences,
+  ArtifactComment,
+  ArtifactKind,
+  ArtifactRecord,
+  BackgroundTask,
+  BrowserAction,
+  BrowserVerificationRecord,
   ConnectionTestResult,
   ContextPreview,
   DiagnosticItem,
@@ -9,22 +15,31 @@ import {
   GitCommitEntry,
   GitRepoState,
   HoverInfo,
+  InlineCompletionRequest,
+  InlineCompletionResponse,
   IPC_CHANNELS,
+  JobExecutionRecord,
   LocalRuntimeStatus,
+  McpServerConfig,
   MessageRecord,
+  MissedRunPolicy,
   ModelDescriptor,
   PatchProposal,
   ProjectSearchMatch,
   ProviderProfile,
   ProviderProfileInput,
+  RewindPreview,
   RunRecord,
+  ScheduledJob,
   SessionRecord,
   StartRunRequest,
+  SteeringNote,
   SymbolLocation,
   TaskExecutionResult,
   ToolCallLog,
   UndoResult,
   WorkbenchEvent,
+  WorkspaceCustomizationSummary,
   WorkspaceSettings
 } from '@hexwright/contracts';
 
@@ -284,5 +299,90 @@ export const ipc = {
     runId?: string | null;
   }) => bridge().invoke<TaskExecutionResult>(IPC_CHANNELS.TASK_RUN, payload),
   stopTask: (taskId: string) => bridge().invoke<{ stopped: boolean }>(IPC_CHANNELS.TASK_STOP, { taskId }),
-  listTasks: (workspaceId: string) => bridge().invoke<TaskExecutionResult[]>(IPC_CHANNELS.TASK_LIST, { workspaceId })
+  listTasks: (workspaceId: string) => bridge().invoke<TaskExecutionResult[]>(IPC_CHANNELS.TASK_LIST, { workspaceId }),
+
+  // Workflows: Inbox, Artifacts, Jobs, Customization/MCP, Browser, Inline Completion, Fork/Rewind
+  listInboxTasks: (workspaceId?: string) =>
+    bridge().invoke<BackgroundTask[]>(IPC_CHANNELS.INBOX_LIST_TASKS, workspaceId ? { workspaceId } : {}),
+  startInboxTask: (payload: {
+    workspaceId: string;
+    title: string;
+    prompt: string;
+    role: 'builder' | 'reviewer' | 'specialist';
+    providerProfileId: string;
+    modelId: string;
+  }) => bridge().invoke<BackgroundTask>(IPC_CHANNELS.INBOX_START_TASK, payload),
+  steerInboxTask: (taskId: string, content: string, kind: 'steering' | 'follow_up' | 'review_comment' = 'steering', anchor?: string) =>
+    bridge().invoke<SteeringNote>(IPC_CHANNELS.INBOX_STEER_TASK, { taskId, content, kind, anchor }),
+  applyInboxTask: (taskId: string) =>
+    bridge().invoke<{ task: BackgroundTask; proposal: PatchProposal | null; conflicts: PatchProposal['files'] }>(
+      IPC_CHANNELS.INBOX_APPLY_TASK,
+      { taskId }
+    ),
+  discardInboxTask: (taskId: string) => bridge().invoke<BackgroundTask>(IPC_CHANNELS.INBOX_DISCARD_TASK, { taskId }),
+  stopInboxTask: (taskId: string) => bridge().invoke<{ stopped: boolean }>(IPC_CHANNELS.INBOX_STOP_TASK, { taskId }),
+
+  listArtifacts: (filter?: { workspaceId?: string; taskId?: string }) =>
+    bridge().invoke<ArtifactRecord[]>(IPC_CHANNELS.ARTIFACT_LIST, filter ?? {}),
+  createArtifact: (payload: {
+    workspaceId: string;
+    kind: ArtifactKind;
+    title: string;
+    content: string;
+    taskId?: string | null;
+  }) => bridge().invoke<ArtifactRecord>(IPC_CHANNELS.ARTIFACT_CREATE, payload),
+  commentOnArtifact: (artifactId: string, anchor: string, body: string, steerAssociatedTask = true) =>
+    bridge().invoke<{ comment: ArtifactComment; revisedArtifact?: ArtifactRecord }>(IPC_CHANNELS.ARTIFACT_COMMENT, {
+      artifactId,
+      anchor,
+      body,
+      steerAssociatedTask
+    }),
+
+  listScheduledJobs: (workspaceId?: string) =>
+    bridge().invoke<ScheduledJob[]>(IPC_CHANNELS.JOB_LIST, workspaceId ? { workspaceId } : {}),
+  saveScheduledJob: (payload: {
+    workspaceId: string;
+    name: string;
+    jobKind: 'review' | 'build' | 'test';
+    promptOrCommand: string;
+    providerProfileId?: string | null;
+    modelId?: string | null;
+    intervalMinutes: number;
+    missedRunPolicy: MissedRunPolicy;
+    enabled: boolean;
+  }) => bridge().invoke<ScheduledJob>(IPC_CHANNELS.JOB_SAVE, payload),
+  deleteScheduledJob: (jobId: string) => bridge().invoke<{ deleted: boolean }>(IPC_CHANNELS.JOB_DELETE, { jobId }),
+  tickScheduledJobs: () => bridge().invoke<JobExecutionRecord[]>(IPC_CHANNELS.JOB_TICK, {}),
+
+  getCustomization: (workspaceId: string) =>
+    bridge().invoke<WorkspaceCustomizationSummary>(IPC_CHANNELS.CUSTOMIZATION_GET, { workspaceId }),
+  setWorkspaceTrust: (workspaceId: string, trusted: boolean) =>
+    bridge().invoke<{ trusted: boolean }>(IPC_CHANNELS.CUSTOMIZATION_SET_TRUST, { workspaceId, trusted }),
+  setHookEnabled: (workspaceId: string, hookId: string, enabled: boolean) =>
+    bridge().invoke<{ ok: boolean }>(IPC_CHANNELS.CUSTOMIZATION_SET_HOOK, { workspaceId, hookId, enabled }),
+  saveMcpServer: (payload: Omit<McpServerConfig, 'id'> & { id?: string }) =>
+    bridge().invoke<McpServerConfig>(IPC_CHANNELS.MCP_SAVE_SERVER, payload),
+  deleteMcpServer: (serverId: string) => bridge().invoke<{ deleted: boolean }>(IPC_CHANNELS.MCP_DELETE_SERVER, { serverId }),
+  listMcpTools: (workspaceId: string, serverId: string) =>
+    bridge().invoke<Array<{ name: string; description?: string }>>(IPC_CHANNELS.MCP_LIST_TOOLS, { workspaceId, serverId }),
+
+  verifyBrowser: (payload: {
+    workspaceId: string;
+    url: string;
+    actions: BrowserAction[];
+    runId?: string | null;
+    taskId?: string | null;
+  }) => bridge().invoke<BrowserVerificationRecord>(IPC_CHANNELS.BROWSER_VERIFY, payload),
+  listBrowserVerifications: (workspaceId: string) =>
+    bridge().invoke<BrowserVerificationRecord[]>(IPC_CHANNELS.BROWSER_LIST, { workspaceId }),
+
+  inlineComplete: (req: InlineCompletionRequest) =>
+    bridge().invoke<InlineCompletionResponse>(IPC_CHANNELS.INLINE_COMPLETE, req),
+  forkSession: (sessionId: string, upToMessageId: string, title?: string) =>
+    bridge().invoke<SessionRecord>(IPC_CHANNELS.SESSION_FORK, { sessionId, upToMessageId, title }),
+  previewRewind: (
+    proposalId: string,
+    openBuffers: Array<{ relativePath: string; content: string; version: number; isDirty: boolean }>
+  ) => bridge().invoke<RewindPreview>(IPC_CHANNELS.PATCH_REWIND_PREVIEW, { proposalId, openBuffers })
 };

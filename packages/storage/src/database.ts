@@ -5,6 +5,12 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   AppPreferences,
   AppPreferencesSchema,
+  ArtifactComment,
+  ArtifactRecord,
+  BackgroundTask,
+  BrowserVerificationRecord,
+  JobExecutionRecord,
+  McpServerConfig,
   MessageRecord,
   PatchProposal,
   ProviderCapabilitiesSchema,
@@ -12,7 +18,9 @@ import {
   ProviderProfile,
   ProviderProfileInput,
   RunRecord,
+  ScheduledJob,
   SessionRecord,
+  SteeringNote,
   TaskExecutionResult,
   ToolCallLog,
   WorkspaceSettings,
@@ -821,6 +829,606 @@ export class HexwrightStorage {
     const cutoff = new Date(Date.now() - retentionDays * 86_400_000).toISOString();
     const result = this.db.prepare('DELETE FROM sessions WHERE updated_at < ?').run(cutoff);
     return Number(result.changes ?? 0);
+  }
+
+  // --- Session Concurrency Lock (GUI + CLI safety) & Conversation Forking ---
+  acquireSessionLock(sessionId: string, ownerId: string, ttlMs = 300_000): boolean {
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const expiresIso = new Date(now.getTime() + ttlMs).toISOString();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('DELETE FROM session_locks WHERE expires_at < ?').run(nowIso);
+      const existing = this.db.prepare('SELECT owner_id FROM session_locks WHERE session_id = ?').get(sessionId) as
+        | { owner_id: string }
+        | undefined;
+      if (existing && existing.owner_id !== ownerId) {
+        this.db.exec('COMMIT');
+        return false;
+      }
+      this.db
+        .prepare(
+          `INSERT INTO session_locks (session_id, owner_id, acquired_at, expires_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(session_id) DO UPDATE SET owner_id = excluded.owner_id, acquired_at = excluded.acquired_at, expires_at = excluded.expires_at`
+        )
+        .run(sessionId, ownerId, nowIso, expiresIso);
+      this.db.exec('COMMIT');
+      return true;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  releaseSessionLock(sessionId: string, ownerId: string): void {
+    this.db.prepare('DELETE FROM session_locks WHERE session_id = ? AND owner_id = ?').run(sessionId, ownerId);
+  }
+
+  forkSession(sessionId: string, upToMessageId: string, customTitle?: string): SessionRecord {
+    const src = this.getSession(sessionId);
+    if (!src) throw new Error(`Session not found: ${sessionId}`);
+    const msgs = this.listMessages(sessionId);
+    const cutIdx = msgs.findIndex((m) => m.id === upToMessageId);
+    if (cutIdx === -1) throw new Error(`Message not found in session: ${upToMessageId}`);
+    const forked = this.createSession({
+      workspaceId: src.workspaceId,
+      title: customTitle || `${src.title} (Fork)`,
+      providerProfileId: src.providerProfileId,
+      modelId: src.modelId,
+      localOnly: src.localOnly
+    });
+    for (const m of msgs.slice(0, cutIdx + 1)) {
+      this.addMessage({
+        sessionId: forked.id,
+        runId: null,
+        role: m.role,
+        content: m.content,
+        citations: m.citations
+      });
+    }
+    return forked;
+  }
+
+  // --- Background Worktree Tasks & Steering Notes ---
+  saveBackgroundTask(task: BackgroundTask): void {
+    this.db
+      .prepare(
+        `INSERT INTO background_tasks (
+          id, workspace_id, workspace_name, session_id, run_id, parent_run_id, title, prompt, role,
+          status, provider_profile_id, model_id, base_revision, worktree_path, worktree_branch,
+          proposal_id, summary, error_message, created_at, updated_at, finished_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          session_id = excluded.session_id,
+          run_id = excluded.run_id,
+          status = excluded.status,
+          base_revision = excluded.base_revision,
+          worktree_path = excluded.worktree_path,
+          worktree_branch = excluded.worktree_branch,
+          proposal_id = excluded.proposal_id,
+          summary = excluded.summary,
+          error_message = excluded.error_message,
+          updated_at = excluded.updated_at,
+          finished_at = excluded.finished_at`
+      )
+      .run(
+        task.id,
+        task.workspaceId,
+        task.workspaceName,
+        task.sessionId,
+        task.runId,
+        task.parentRunId,
+        task.title,
+        task.prompt,
+        task.role,
+        task.status,
+        task.providerProfileId,
+        task.modelId,
+        task.baseRevision,
+        task.worktreePath,
+        task.worktreeBranch,
+        task.proposalId,
+        this.vault.redactText(task.summary),
+        task.errorMessage ? this.vault.redactText(task.errorMessage) : null,
+        task.createdAt,
+        task.updatedAt,
+        task.finishedAt
+      );
+  }
+
+  getBackgroundTask(taskId: string): BackgroundTask | null {
+    const row = this.db.prepare('SELECT * FROM background_tasks WHERE id = ?').get(taskId) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapBackgroundTask(row) : null;
+  }
+
+  listBackgroundTasks(workspaceId?: string): BackgroundTask[] {
+    const rows = (
+      workspaceId
+        ? this.db
+            .prepare('SELECT * FROM background_tasks WHERE workspace_id = ? ORDER BY updated_at DESC')
+            .all(workspaceId)
+        : this.db.prepare('SELECT * FROM background_tasks ORDER BY updated_at DESC').all()
+    ) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapBackgroundTask(r));
+  }
+
+  addSteeringNote(note: Omit<SteeringNote, 'id' | 'createdAt' | 'consumed'>): SteeringNote {
+    const id = `steer_${crypto.randomUUID()}`;
+    const createdAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO steering_notes (id, task_id, kind, content, anchor, consumed, created_at)
+         VALUES (?, ?, ?, ?, ?, 0, ?)`
+      )
+      .run(id, note.taskId, note.kind, note.content, note.anchor ?? null, createdAt);
+    this.db.prepare('UPDATE background_tasks SET updated_at = ? WHERE id = ?').run(createdAt, note.taskId);
+    return { ...note, id, anchor: note.anchor ?? null, consumed: false, createdAt };
+  }
+
+  listSteeringNotes(taskId: string, onlyUnconsumed = false): SteeringNote[] {
+    const sql = onlyUnconsumed
+      ? 'SELECT * FROM steering_notes WHERE task_id = ? AND consumed = 0 ORDER BY created_at ASC'
+      : 'SELECT * FROM steering_notes WHERE task_id = ? ORDER BY created_at ASC';
+    const rows = this.db.prepare(sql).all(taskId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: r.id as string,
+      taskId: r.task_id as string,
+      kind: r.kind as SteeringNote['kind'],
+      content: r.content as string,
+      anchor: (r.anchor as string | null) ?? null,
+      consumed: Boolean(r.consumed),
+      createdAt: r.created_at as string
+    }));
+  }
+
+  markSteeringNotesConsumed(noteIds: string[]): void {
+    for (const id of noteIds) {
+      this.db.prepare('UPDATE steering_notes SET consumed = 1 WHERE id = ?').run(id);
+    }
+  }
+
+  // --- Versioned Artifacts & Anchored Comments ---
+  createArtifact(input: Omit<ArtifactRecord, 'id' | 'version' | 'comments' | 'createdAt'> & { id?: string; version?: number }): ArtifactRecord {
+    const now = new Date().toISOString();
+    const prevRow = (
+      input.taskId
+        ? this.db
+            .prepare('SELECT MAX(version) as v FROM artifacts WHERE workspace_id = ? AND task_id = ? AND kind = ?')
+            .get(input.workspaceId, input.taskId, input.kind)
+        : this.db
+            .prepare('SELECT MAX(version) as v FROM artifacts WHERE workspace_id = ? AND title = ? AND kind = ?')
+            .get(input.workspaceId, input.title, input.kind)
+    ) as { v: number | null } | undefined;
+
+    const version = input.version ?? (prevRow?.v ?? 0) + 1;
+    const id = input.id ?? `art_${crypto.randomUUID()}`;
+    this.db
+      .prepare(
+        `INSERT INTO artifacts (
+          id, workspace_id, session_id, task_id, run_id, kind, title, version, content,
+          linked_diff_id, linked_task_run_id, linked_browser_run_id, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.workspaceId,
+        input.sessionId ?? null,
+        input.taskId ?? null,
+        input.runId ?? null,
+        input.kind,
+        input.title,
+        version,
+        this.vault.redactText(input.content),
+        input.linkedDiffId ?? null,
+        input.linkedTaskRunId ?? null,
+        input.linkedBrowserRunId ?? null,
+        now
+      );
+    return this.getArtifact(id)!;
+  }
+
+  getArtifact(artifactId: string): ArtifactRecord | null {
+    const row = this.db.prepare('SELECT * FROM artifacts WHERE id = ?').get(artifactId) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapArtifact(row) : null;
+  }
+
+  listArtifacts(filter?: { workspaceId?: string; taskId?: string }): ArtifactRecord[] {
+    let rows: Array<Record<string, unknown>>;
+    if (filter?.taskId) {
+      rows = this.db
+        .prepare('SELECT * FROM artifacts WHERE task_id = ? ORDER BY created_at DESC, version DESC')
+        .all(filter.taskId) as Array<Record<string, unknown>>;
+    } else if (filter?.workspaceId) {
+      rows = this.db
+        .prepare('SELECT * FROM artifacts WHERE workspace_id = ? ORDER BY created_at DESC, version DESC')
+        .all(filter.workspaceId) as Array<Record<string, unknown>>;
+    } else {
+      rows = this.db
+        .prepare('SELECT * FROM artifacts ORDER BY created_at DESC, version DESC')
+        .all() as Array<Record<string, unknown>>;
+    }
+    return rows.map((r) => this.mapArtifact(r));
+  }
+
+  addArtifactComment(artifactId: string, anchor: string, body: string): ArtifactComment {
+    const art = this.getArtifact(artifactId);
+    if (!art) throw new Error(`Artifact not found: ${artifactId}`);
+    const id = `cmt_${crypto.randomUUID()}`;
+    const createdAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO artifact_comments (id, artifact_id, artifact_version, anchor, body, resolved_in_version, created_at)
+         VALUES (?, ?, ?, ?, ?, NULL, ?)`
+      )
+      .run(id, artifactId, art.version, anchor, body, createdAt);
+    return {
+      id,
+      artifactId,
+      artifactVersion: art.version,
+      anchor,
+      body,
+      resolvedInVersion: null,
+      createdAt
+    };
+  }
+
+  resolveArtifactComments(artifactId: string, resolvedInVersion: number): void {
+    this.db
+      .prepare('UPDATE artifact_comments SET resolved_in_version = ? WHERE artifact_id = ? AND resolved_in_version IS NULL')
+      .run(resolvedInVersion, artifactId);
+  }
+
+  // --- Repeatable Scheduled Jobs with Occurrence Deduplication ---
+  saveScheduledJob(input: Omit<ScheduledJob, 'id' | 'createdAt' | 'lastRunAt' | 'lastRevision' | 'lastOutcome'> & { id?: string }): ScheduledJob {
+    const now = new Date().toISOString();
+    const id = input.id ?? `job_${crypto.randomUUID()}`;
+    this.db
+      .prepare(
+        `INSERT INTO scheduled_jobs (
+          id, workspace_id, name, job_kind, prompt_or_command, provider_profile_id, model_id,
+          interval_minutes, missed_run_policy, enabled, next_run_at, last_run_at, last_revision, last_outcome, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          name = excluded.name,
+          job_kind = excluded.job_kind,
+          prompt_or_command = excluded.prompt_or_command,
+          provider_profile_id = excluded.provider_profile_id,
+          model_id = excluded.model_id,
+          interval_minutes = excluded.interval_minutes,
+          missed_run_policy = excluded.missed_run_policy,
+          enabled = excluded.enabled,
+          next_run_at = excluded.next_run_at`
+      )
+      .run(
+        id,
+        input.workspaceId,
+        input.name,
+        input.jobKind,
+        input.promptOrCommand,
+        input.providerProfileId ?? null,
+        input.modelId ?? null,
+        input.intervalMinutes,
+        input.missedRunPolicy,
+        input.enabled ? 1 : 0,
+        input.nextRunAt,
+        now
+      );
+    return this.getScheduledJob(id)!;
+  }
+
+  getScheduledJob(jobId: string): ScheduledJob | null {
+    const row = this.db.prepare('SELECT * FROM scheduled_jobs WHERE id = ?').get(jobId) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapScheduledJob(row) : null;
+  }
+
+  listScheduledJobs(workspaceId?: string): ScheduledJob[] {
+    const rows = (
+      workspaceId
+        ? this.db.prepare('SELECT * FROM scheduled_jobs WHERE workspace_id = ? ORDER BY created_at DESC').all(workspaceId)
+        : this.db.prepare('SELECT * FROM scheduled_jobs ORDER BY created_at DESC').all()
+    ) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapScheduledJob(r));
+  }
+
+  deleteScheduledJob(jobId: string): void {
+    this.db.prepare('DELETE FROM scheduled_jobs WHERE id = ?').run(jobId);
+  }
+
+  updateScheduledJobAfterRun(jobId: string, patch: { nextRunAt: string; lastRunAt: string; lastRevision: string | null; lastOutcome: string }): void {
+    this.db
+      .prepare('UPDATE scheduled_jobs SET next_run_at = ?, last_run_at = ?, last_revision = ?, last_outcome = ? WHERE id = ?')
+      .run(patch.nextRunAt, patch.lastRunAt, patch.lastRevision, patch.lastOutcome, jobId);
+  }
+
+  tryClaimJobOccurrence(params: {
+    jobId: string;
+    occurrenceKey: string;
+    workspaceId: string;
+    revision: string | null;
+    modelId: string | null;
+  }): JobExecutionRecord | null {
+    const id = `jexec_${crypto.randomUUID()}`;
+    const startedAt = new Date().toISOString();
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO job_executions (id, job_id, occurrence_key, workspace_id, revision, model_id, status, output_summary, started_at, finished_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'running', '', ?, NULL)`
+        )
+        .run(id, params.jobId, params.occurrenceKey, params.workspaceId, params.revision, params.modelId, startedAt);
+      return {
+        id,
+        jobId: params.jobId,
+        occurrenceKey: params.occurrenceKey,
+        workspaceId: params.workspaceId,
+        revision: params.revision,
+        modelId: params.modelId,
+        status: 'running',
+        outputSummary: '',
+        startedAt,
+        finishedAt: null
+      };
+    } catch {
+      // UNIQUE(job_id, occurrence_key) conflict -> already claimed/executed by another instance!
+      return null;
+    }
+  }
+
+  finishJobExecution(execId: string, status: JobExecutionRecord['status'], outputSummary: string): void {
+    this.db
+      .prepare('UPDATE job_executions SET status = ?, output_summary = ?, finished_at = ? WHERE id = ?')
+      .run(status, this.vault.redactText(outputSummary), new Date().toISOString(), execId);
+  }
+
+  listJobExecutions(jobId: string): JobExecutionRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM job_executions WHERE job_id = ? ORDER BY started_at DESC LIMIT 50')
+      .all(jobId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: r.id as string,
+      jobId: r.job_id as string,
+      occurrenceKey: r.occurrence_key as string,
+      workspaceId: r.workspace_id as string,
+      revision: (r.revision as string | null) ?? null,
+      modelId: (r.model_id as string | null) ?? null,
+      status: r.status as JobExecutionRecord['status'],
+      outputSummary: (r.output_summary as string) ?? '',
+      startedAt: r.started_at as string,
+      finishedAt: (r.finished_at as string | null) ?? null
+    }));
+  }
+
+  // --- Workspace Trust, Hook States, MCP Servers ---
+  getWorkspaceTrust(workspaceId: string): boolean {
+    const row = this.db.prepare('SELECT trusted FROM workspace_trust WHERE workspace_id = ?').get(workspaceId) as
+      | { trusted: number }
+      | undefined;
+    return Boolean(row?.trusted);
+  }
+
+  setWorkspaceTrust(workspaceId: string, trusted: boolean): boolean {
+    this.db
+      .prepare(
+        `INSERT INTO workspace_trust (workspace_id, trusted, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(workspace_id) DO UPDATE SET trusted = excluded.trusted, updated_at = excluded.updated_at`
+      )
+      .run(workspaceId, trusted ? 1 : 0, new Date().toISOString());
+    return trusted;
+  }
+
+  getHookStates(workspaceId: string): Record<string, boolean> {
+    const rows = this.db
+      .prepare('SELECT hook_id, enabled FROM hook_states WHERE workspace_id = ?')
+      .all(workspaceId) as Array<{ hook_id: string; enabled: number }>;
+    const map: Record<string, boolean> = {};
+    for (const r of rows) map[r.hook_id] = Boolean(r.enabled);
+    return map;
+  }
+
+  setHookEnabled(workspaceId: string, hookId: string, enabled: boolean): void {
+    this.db
+      .prepare(
+        `INSERT INTO hook_states (workspace_id, hook_id, enabled, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(workspace_id, hook_id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at`
+      )
+      .run(workspaceId, hookId, enabled ? 1 : 0, new Date().toISOString());
+  }
+
+  saveMcpServer(input: Omit<McpServerConfig, 'id'> & { id?: string }): McpServerConfig {
+    const id = input.id ?? `mcp_${crypto.randomUUID()}`;
+    this.db
+      .prepare(
+        `INSERT INTO mcp_servers (id, workspace_id, name, command, args_json, env_json, enabled, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           workspace_id = excluded.workspace_id,
+           name = excluded.name,
+           command = excluded.command,
+           args_json = excluded.args_json,
+           env_json = excluded.env_json,
+           enabled = excluded.enabled,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        id,
+        input.workspaceId ?? null,
+        input.name,
+        input.command,
+        JSON.stringify(input.args ?? []),
+        JSON.stringify(input.env ?? {}),
+        input.enabled ? 1 : 0,
+        new Date().toISOString()
+      );
+    return this.getMcpServer(id)!;
+  }
+
+  getMcpServer(serverId: string): McpServerConfig | null {
+    const row = this.db.prepare('SELECT * FROM mcp_servers WHERE id = ?').get(serverId) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapMcpServer(row) : null;
+  }
+
+  listMcpServers(workspaceId?: string): McpServerConfig[] {
+    const rows = (
+      workspaceId
+        ? this.db
+            .prepare('SELECT * FROM mcp_servers WHERE workspace_id = ? OR workspace_id IS NULL ORDER BY name ASC')
+            .all(workspaceId)
+        : this.db.prepare('SELECT * FROM mcp_servers ORDER BY name ASC').all()
+    ) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapMcpServer(r));
+  }
+
+  deleteMcpServer(serverId: string): void {
+    this.db.prepare('DELETE FROM mcp_servers WHERE id = ?').run(serverId);
+  }
+
+  // --- Browser Verification Evidence ---
+  saveBrowserVerification(rec: BrowserVerificationRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO browser_verifications (
+          id, workspace_id, run_id, task_id, revision, url, status, assertions_json,
+          console_errors_json, screenshot_path, downloaded_files_json, duration_ms, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        rec.id,
+        rec.workspaceId,
+        rec.runId ?? null,
+        rec.taskId ?? null,
+        rec.revision ?? null,
+        rec.url,
+        rec.status,
+        JSON.stringify(rec.assertions),
+        JSON.stringify(rec.consoleErrors),
+        rec.screenshotPath ?? null,
+        JSON.stringify(rec.downloadedFiles ?? []),
+        rec.durationMs,
+        rec.createdAt
+      );
+  }
+
+  listBrowserVerifications(workspaceId: string): BrowserVerificationRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM browser_verifications WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 50')
+      .all(workspaceId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: r.id as string,
+      workspaceId: r.workspace_id as string,
+      runId: (r.run_id as string | null) ?? null,
+      taskId: (r.task_id as string | null) ?? null,
+      revision: (r.revision as string | null) ?? null,
+      url: r.url as string,
+      status: r.status as BrowserVerificationRecord['status'],
+      assertions: JSON.parse((r.assertions_json as string) || '[]'),
+      consoleErrors: JSON.parse((r.console_errors_json as string) || '[]'),
+      screenshotPath: (r.screenshot_path as string | null) ?? null,
+      downloadedFiles: JSON.parse((r.downloaded_files_json as string) || '[]'),
+      durationMs: Number(r.duration_ms ?? 0),
+      createdAt: r.created_at as string
+    }));
+  }
+
+  private mapBackgroundTask(row: Record<string, unknown>): BackgroundTask {
+    const id = row.id as string;
+    return {
+      id,
+      workspaceId: row.workspace_id as string,
+      workspaceName: row.workspace_name as string,
+      sessionId: (row.session_id as string | null) ?? null,
+      runId: (row.run_id as string | null) ?? null,
+      parentRunId: (row.parent_run_id as string | null) ?? null,
+      title: row.title as string,
+      prompt: row.prompt as string,
+      role: (row.role as BackgroundTask['role']) ?? 'builder',
+      status: row.status as BackgroundTask['status'],
+      providerProfileId: row.provider_profile_id as string,
+      modelId: row.model_id as string,
+      baseRevision: (row.base_revision as string | null) ?? null,
+      worktreePath: (row.worktree_path as string | null) ?? null,
+      worktreeBranch: (row.worktree_branch as string | null) ?? null,
+      proposalId: (row.proposal_id as string | null) ?? null,
+      summary: (row.summary as string) ?? '',
+      errorMessage: (row.error_message as string | null) ?? null,
+      steeringNotes: this.listSteeringNotes(id),
+      createdAt: row.created_at as string,
+      updatedAt: row.updated_at as string,
+      finishedAt: (row.finished_at as string | null) ?? null
+    };
+  }
+
+  private mapArtifact(row: Record<string, unknown>): ArtifactRecord {
+    const id = row.id as string;
+    const commentRows = this.db
+      .prepare('SELECT * FROM artifact_comments WHERE artifact_id = ? ORDER BY created_at ASC')
+      .all(id) as Array<Record<string, unknown>>;
+    return {
+      id,
+      workspaceId: row.workspace_id as string,
+      sessionId: (row.session_id as string | null) ?? null,
+      taskId: (row.task_id as string | null) ?? null,
+      runId: (row.run_id as string | null) ?? null,
+      kind: row.kind as ArtifactRecord['kind'],
+      title: row.title as string,
+      version: Number(row.version ?? 1),
+      content: row.content as string,
+      linkedDiffId: (row.linked_diff_id as string | null) ?? null,
+      linkedTaskRunId: (row.linked_task_run_id as string | null) ?? null,
+      linkedBrowserRunId: (row.linked_browser_run_id as string | null) ?? null,
+      comments: commentRows.map((c) => ({
+        id: c.id as string,
+        artifactId: c.artifact_id as string,
+        artifactVersion: Number(c.artifact_version ?? 1),
+        anchor: c.anchor as string,
+        body: c.body as string,
+        resolvedInVersion: c.resolved_in_version !== null && c.resolved_in_version !== undefined ? Number(c.resolved_in_version) : null,
+        createdAt: c.created_at as string
+      })),
+      createdAt: row.created_at as string
+    };
+  }
+
+  private mapScheduledJob(row: Record<string, unknown>): ScheduledJob {
+    return {
+      id: row.id as string,
+      workspaceId: row.workspace_id as string,
+      name: row.name as string,
+      jobKind: row.job_kind as ScheduledJob['jobKind'],
+      promptOrCommand: row.prompt_or_command as string,
+      providerProfileId: (row.provider_profile_id as string | null) ?? null,
+      modelId: (row.model_id as string | null) ?? null,
+      intervalMinutes: Number(row.interval_minutes ?? 60),
+      missedRunPolicy: row.missed_run_policy as ScheduledJob['missedRunPolicy'],
+      enabled: Boolean(row.enabled),
+      nextRunAt: row.next_run_at as string,
+      lastRunAt: (row.last_run_at as string | null) ?? null,
+      lastRevision: (row.last_revision as string | null) ?? null,
+      lastOutcome: (row.last_outcome as string | null) ?? null,
+      createdAt: row.created_at as string
+    };
+  }
+
+  private mapMcpServer(row: Record<string, unknown>): McpServerConfig {
+    return {
+      id: row.id as string,
+      workspaceId: (row.workspace_id as string | null) ?? null,
+      name: row.name as string,
+      command: row.command as string,
+      args: JSON.parse((row.args_json as string) || '[]'),
+      env: JSON.parse((row.env_json as string) || '{}'),
+      enabled: Boolean(row.enabled)
+    };
   }
 
   // --- Row Mappers ---

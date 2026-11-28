@@ -3,6 +3,13 @@ import { AppPreferencesSchema } from './common.js';
 import { ProviderProfileInputSchema } from './provider.js';
 import { StartRunRequestSchema } from './agent.js';
 import { ApprovalModeSchema, EditorSelectionSchema, NamedTaskSchema } from './workspace.js';
+import {
+  ArtifactKindSchema,
+  BrowserActionSchema,
+  InlineCompletionRequestSchema,
+  McpServerConfigSchema,
+  MissedRunPolicySchema
+} from './workflows.js';
 
 export const IPC_CHANNELS = {
   // App & Preferences
@@ -77,6 +84,33 @@ export const IPC_CHANNELS = {
   TASK_RUN: 'hexwright:task:run',
   TASK_STOP: 'hexwright:task:stop',
   TASK_LIST: 'hexwright:task:list',
+
+  // Workflows: Worktree Inbox, Artifacts, Scheduler, Customization, MCP, Browser, Inline Completion, Fork/Rewind
+  INBOX_LIST_TASKS: 'hexwright:inbox:listTasks',
+  INBOX_START_TASK: 'hexwright:inbox:startTask',
+  INBOX_STEER_TASK: 'hexwright:inbox:steerTask',
+  INBOX_APPLY_TASK: 'hexwright:inbox:applyTask',
+  INBOX_DISCARD_TASK: 'hexwright:inbox:discardTask',
+  INBOX_STOP_TASK: 'hexwright:inbox:stopTask',
+  ARTIFACT_LIST: 'hexwright:artifact:list',
+  ARTIFACT_CREATE: 'hexwright:artifact:create',
+  ARTIFACT_COMMENT: 'hexwright:artifact:comment',
+  JOB_LIST: 'hexwright:job:list',
+  JOB_SAVE: 'hexwright:job:save',
+  JOB_DELETE: 'hexwright:job:delete',
+  JOB_TICK: 'hexwright:job:tick',
+  CUSTOMIZATION_GET: 'hexwright:customization:get',
+  CUSTOMIZATION_SET_TRUST: 'hexwright:customization:setTrust',
+  CUSTOMIZATION_SET_HOOK: 'hexwright:customization:setHook',
+  MCP_SAVE_SERVER: 'hexwright:mcp:saveServer',
+  MCP_DELETE_SERVER: 'hexwright:mcp:deleteServer',
+  MCP_LIST_TOOLS: 'hexwright:mcp:listTools',
+  MCP_CALL_TOOL: 'hexwright:mcp:callTool',
+  BROWSER_VERIFY: 'hexwright:browser:verify',
+  BROWSER_LIST: 'hexwright:browser:list',
+  INLINE_COMPLETE: 'hexwright:inline:complete',
+  SESSION_FORK: 'hexwright:session:fork',
+  PATCH_REWIND_PREVIEW: 'hexwright:patch:rewindPreview',
 
   // Events stream (main -> renderer)
   EVENT_STREAM: 'hexwright:event'
@@ -261,5 +295,93 @@ export const IpcSchemas = {
     runId: z.string().nullable().optional()
   }),
   [IPC_CHANNELS.TASK_STOP]: z.object({ taskId: z.string().min(1) }),
-  [IPC_CHANNELS.TASK_LIST]: z.object({ workspaceId: z.string().min(1) })
+  [IPC_CHANNELS.TASK_LIST]: z.object({ workspaceId: z.string().min(1) }),
+  [IPC_CHANNELS.INBOX_LIST_TASKS]: z.object({ workspaceId: z.string().optional() }).optional(),
+  [IPC_CHANNELS.INBOX_START_TASK]: z.object({
+    workspaceId: z.string().min(1),
+    title: z.string().min(1),
+    prompt: z.string().min(1),
+    role: z.enum(['builder', 'reviewer', 'specialist']).default('builder'),
+    providerProfileId: z.string().min(1),
+    modelId: z.string().min(1),
+    sessionId: z.string().optional(),
+    parentRunId: z.string().optional()
+  }),
+  [IPC_CHANNELS.INBOX_STEER_TASK]: z.object({
+    taskId: z.string().min(1),
+    kind: z.enum(['steering', 'follow_up', 'review_comment']).default('steering'),
+    content: z.string().min(1),
+    anchor: z.string().nullable().optional()
+  }),
+  [IPC_CHANNELS.INBOX_APPLY_TASK]: z.object({ taskId: z.string().min(1) }),
+  [IPC_CHANNELS.INBOX_DISCARD_TASK]: z.object({ taskId: z.string().min(1) }),
+  [IPC_CHANNELS.INBOX_STOP_TASK]: z.object({ taskId: z.string().min(1) }),
+  [IPC_CHANNELS.ARTIFACT_LIST]: z.object({ workspaceId: z.string().optional(), taskId: z.string().optional() }).optional(),
+  [IPC_CHANNELS.ARTIFACT_CREATE]: z.object({
+    workspaceId: z.string().min(1),
+    sessionId: z.string().nullable().optional(),
+    taskId: z.string().nullable().optional(),
+    runId: z.string().nullable().optional(),
+    kind: ArtifactKindSchema,
+    title: z.string().min(1),
+    content: z.string(),
+    linkedDiffId: z.string().nullable().optional(),
+    linkedTaskRunId: z.string().nullable().optional(),
+    linkedBrowserRunId: z.string().nullable().optional()
+  }),
+  [IPC_CHANNELS.ARTIFACT_COMMENT]: z.object({
+    artifactId: z.string().min(1),
+    anchor: z.string().min(1),
+    body: z.string().min(1),
+    steerAssociatedTask: z.boolean().default(true)
+  }),
+  [IPC_CHANNELS.JOB_LIST]: z.object({ workspaceId: z.string().optional() }).optional(),
+  [IPC_CHANNELS.JOB_SAVE]: z.object({
+    id: z.string().optional(),
+    workspaceId: z.string().min(1),
+    name: z.string().min(1),
+    jobKind: z.enum(['review', 'build', 'test']),
+    promptOrCommand: z.string().min(1),
+    providerProfileId: z.string().nullable().optional(),
+    modelId: z.string().nullable().optional(),
+    intervalMinutes: z.number().int().min(1).max(10080).default(60),
+    missedRunPolicy: MissedRunPolicySchema.default('run-once'),
+    enabled: z.boolean().default(true),
+    nextRunAt: z.string().optional()
+  }),
+  [IPC_CHANNELS.JOB_DELETE]: z.object({ jobId: z.string().min(1) }),
+  [IPC_CHANNELS.JOB_TICK]: z.object({ nowIso: z.string().optional() }).optional(),
+  [IPC_CHANNELS.CUSTOMIZATION_GET]: z.object({ workspaceId: z.string().min(1) }),
+  [IPC_CHANNELS.CUSTOMIZATION_SET_TRUST]: z.object({ workspaceId: z.string().min(1), trusted: z.boolean() }),
+  [IPC_CHANNELS.CUSTOMIZATION_SET_HOOK]: z.object({
+    workspaceId: z.string().min(1),
+    hookId: z.string().min(1),
+    enabled: z.boolean()
+  }),
+  [IPC_CHANNELS.MCP_SAVE_SERVER]: McpServerConfigSchema.omit({ id: true }).extend({ id: z.string().optional() }),
+  [IPC_CHANNELS.MCP_DELETE_SERVER]: z.object({ serverId: z.string().min(1) }),
+  [IPC_CHANNELS.MCP_LIST_TOOLS]: z.object({ workspaceId: z.string().min(1), serverId: z.string().min(1) }),
+  [IPC_CHANNELS.MCP_CALL_TOOL]: z.object({
+    workspaceId: z.string().min(1),
+    serverId: z.string().min(1),
+    toolName: z.string().min(1),
+    args: z.record(z.unknown()).default({})
+  }),
+  [IPC_CHANNELS.BROWSER_VERIFY]: z.object({
+    workspaceId: z.string().min(1),
+    url: z.string().min(1),
+    actions: z.array(BrowserActionSchema),
+    runId: z.string().nullable().optional(),
+    taskId: z.string().nullable().optional(),
+    screenshotName: z.string().optional()
+  }),
+  [IPC_CHANNELS.BROWSER_LIST]: z.object({ workspaceId: z.string().min(1) }),
+  [IPC_CHANNELS.INLINE_COMPLETE]: InlineCompletionRequestSchema,
+  [IPC_CHANNELS.SESSION_FORK]: z.object({ sessionId: z.string().min(1), upToMessageId: z.string().min(1), title: z.string().optional() }),
+  [IPC_CHANNELS.PATCH_REWIND_PREVIEW]: z.object({
+    proposalId: z.string().min(1),
+    openBuffers: z
+      .array(z.object({ relativePath: z.string(), content: z.string(), version: z.number().int().min(1), isDirty: z.boolean() }))
+      .default([])
+  })
 } as const;

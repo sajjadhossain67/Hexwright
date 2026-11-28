@@ -11,8 +11,10 @@ export const ProviderProtocolSchema = z.enum([
 export type ProviderProtocol = z.infer<typeof ProviderProtocolSchema>;
 
 export const ProviderCapabilitiesSchema = z.object({
+  text: z.boolean().default(true),
   streaming: z.boolean().default(true),
   toolCalls: z.boolean().default(true),
+  imageInput: z.boolean().default(false),
   modelListing: z.boolean().default(true),
   contextSize: z.number().int().min(1024).max(2000000).default(32768),
   usageReporting: z.boolean().default(true)

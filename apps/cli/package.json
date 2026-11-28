@@ -1,0 +1,16 @@
+{
+  "name": "@hexwright/cli",
+  "version": "1.0.0",
+  "type": "module",
+  "bin": {
+    "malvek": "./dist/index.js"
+  },
+  "main": "./dist/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@hexwright/contracts": "1.0.0",
+    "@hexwright/core": "1.0.0"
+  }
+}

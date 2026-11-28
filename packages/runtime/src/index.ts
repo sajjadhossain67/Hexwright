@@ -5,3 +5,7 @@ export * from './typescriptService.js';
 export * from './terminal.js';
 export * from './localInference.js';
 export * from './taskRunner.js';
+export * from './worktrees.js';
+export * from './mcpClient.js';
+export * from './customization.js';
+export * from './browserRunner.js';

@@ -346,6 +346,14 @@ try {
   await page.click('[data-testid="btn-new-terminal"]');
   await page.waitForSelector('[data-testid="term-tab-Shell 2"]', { timeout: 8000 });
 
+  // Verify Agent Manager Inbox modal opens cleanly across all 4 workflow tabs
+  await page.click('[data-testid="btn-agent-manager"]');
+  await page.waitForSelector('[data-testid="agent-manager-modal"]');
+  await page.click('[data-testid="am-tab-artifacts"]');
+  await page.click('[data-testid="am-tab-browser"]');
+  await page.click('[data-testid="am-tab-automation"]');
+  await page.click('[data-testid="btn-close-agent-manager"]');
+
   await page.click('[data-testid="btn-command-palette"]');
   await page.waitForSelector('[data-testid="command-palette"]');
   await page.keyboard.press('Escape');

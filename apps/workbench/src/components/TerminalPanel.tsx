@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Terminal as XTerm } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
-import { AlertCircle, Play, Plus, Square, Terminal as TerminalIcon, X } from 'lucide-react';
+import { AlertCircle, Play, Plus, Sparkles, Square, Terminal as TerminalIcon, X } from 'lucide-react';
 import { DiagnosticItem, NamedTask, TaskExecutionResult, ThemeMode } from '@hexwright/contracts';
 import { ipc } from '../lib/ipc';
 
@@ -21,6 +21,7 @@ interface TerminalPanelProps {
   taskRuns: TaskExecutionResult[];
   diagnostics: DiagnosticItem[];
   onJumpToDiagnostic: (d: DiagnosticItem) => void;
+  onSendToMalvek: (text: string, focusPath?: string) => void;
   onRunTask: (taskId?: string, customCommand?: string) => Promise<void>;
   onStopTask: (taskId: string) => Promise<void>;
   terminalEventStreamRef: React.MutableRefObject<((terminalId: string, data: string) => void) | null>;
@@ -34,6 +35,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   taskRuns,
   diagnostics,
   onJumpToDiagnostic,
+  onSendToMalvek,
   onRunTask,
   onStopTask,
   terminalEventStreamRef
@@ -252,6 +254,23 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
                 type="button"
                 className="hw-btn"
                 style={{ height: 24, fontSize: 11.5 }}
+                onClick={() => {
+                  const inst = activeTermId ? instancesRef.current.get(activeTermId) : null;
+                  const sel = inst?.xterm.getSelection()?.trim();
+                  if (sel) {
+                    onSendToMalvek(`Investigate this selected terminal output:\n\`\`\`\n${sel}\n\`\`\``);
+                  } else {
+                    onSendToMalvek('Help me diagnose the recent output in my developer terminal.');
+                  }
+                }}
+                data-testid="btn-send-terminal-to-malvek"
+              >
+                <Sparkles size={11} style={{ color: 'var(--hw-accent-bright)' }} /> Send to Malvek
+              </button>
+              <button
+                type="button"
+                className="hw-btn"
+                style={{ height: 24, fontSize: 11.5 }}
                 onClick={() => void createNewTerminalTab()}
                 data-testid="btn-new-terminal"
               >
@@ -337,11 +356,27 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
                     <span className="hw-badge">{t.networkDisabled ? 'Network Off' : 'Network Allowed'}</span>
                     <span style={{ fontSize: 11, color: 'var(--hw-text-muted)' }}>{t.durationMs}ms</span>
                   </div>
-                  {t.status === 'running' && (
-                    <button type="button" className="hw-btn hw-btn-danger" onClick={() => void onStopTask(t.id)}>
-                      <Square size={11} /> Stop
-                    </button>
-                  )}
+                  <div style={{ display: 'flex', gap: 4 }}>
+                    {t.status === 'failed' && (
+                      <button
+                        type="button"
+                        className="hw-btn"
+                        style={{ height: 22, fontSize: 11 }}
+                        onClick={() =>
+                          onSendToMalvek(
+                            `Fix failing task "${t.taskName}" (exit ${t.exitCode}):\n\`\`\`\n${(t.stdout + '\n' + t.stderr).slice(-2000)}\n\`\`\``
+                          )
+                        }
+                      >
+                        <Sparkles size={11} /> Send to Malvek
+                      </button>
+                    )}
+                    {t.status === 'running' && (
+                      <button type="button" className="hw-btn hw-btn-danger" onClick={() => void onStopTask(t.id)}>
+                        <Square size={11} /> Stop
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div style={{ fontSize: 11, color: 'var(--hw-text-muted)', marginBottom: 4 }}>
                   cwd: {t.cwd} | runner: {t.isolationMode}
@@ -378,24 +413,39 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
             <div style={{ padding: 8, color: 'var(--hw-text-muted)' }}>No diagnostics detected in open files.</div>
           ) : (
             diagnostics.map((d, idx) => (
-              <button
-                key={`${d.relativePath}:${d.startLine}:${d.code}:${idx}`}
-                type="button"
-                className="hw-tree-row"
-                onClick={() => onJumpToDiagnostic(d)}
-              >
-                <AlertCircle
-                  size={13}
-                  style={{ color: d.severity === 'error' ? 'var(--hw-error)' : 'var(--hw-warning)', flexShrink: 0 }}
-                />
-                <span className="hw-badge">{d.severity.toUpperCase()}</span>
-                <span style={{ fontWeight: 600 }}>
-                  {d.relativePath}:{d.startLine}:{d.startColumn}
-                </span>
-                <span style={{ color: 'var(--hw-text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {d.message} (TS{d.code})
-                </span>
-              </button>
+              <div key={`${d.relativePath}:${d.startLine}:${d.code}:${idx}`} style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                <button
+                  type="button"
+                  className="hw-tree-row"
+                  onClick={() => onJumpToDiagnostic(d)}
+                >
+                  <AlertCircle
+                    size={13}
+                    style={{ color: d.severity === 'error' ? 'var(--hw-error)' : 'var(--hw-warning)', flexShrink: 0 }}
+                  />
+                  <span className="hw-badge">{d.severity.toUpperCase()}</span>
+                  <span style={{ fontWeight: 600 }}>
+                    {d.relativePath}:{d.startLine}:{d.startColumn}
+                  </span>
+                  <span style={{ color: 'var(--hw-text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {d.message} (TS{d.code})
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="hw-btn"
+                  style={{ height: 22, fontSize: 10.5 }}
+                  onClick={() =>
+                    onSendToMalvek(
+                      `Fix diagnostic TS${d.code} at ${d.relativePath}:${d.startLine}:${d.startColumn}: ${d.message}`,
+                      d.relativePath
+                    )
+                  }
+                  data-testid={`btn-send-diag-${idx}`}
+                >
+                  <Sparkles size={10} /> Send to Malvek
+                </button>
+              </div>
             ))
           )}
         </div>

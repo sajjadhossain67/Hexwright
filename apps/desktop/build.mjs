@@ -16,7 +16,7 @@ await build({
   target: 'node22',
   format: 'esm',
   sourcemap: true,
-  external: ['electron', '@lydell/node-pty', 'typescript', 'chokidar', 'fsevents'],
+  external: ['electron', '@lydell/node-pty', 'typescript', 'chokidar', 'fsevents', 'playwright-core'],
   banner: {
     js: `import { createRequire as __hexRequire } from 'node:module'; const require = __hexRequire(import.meta.url);`
   }

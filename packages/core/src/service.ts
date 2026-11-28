@@ -27,6 +27,7 @@ import { HexwrightStorage, RecoveryReport, SafeStorageBridge } from '@hexwright/
 import { ContextAssembler, OpenBufferInput } from './contextAssembler.js';
 import { MalvekAgent } from './malvekAgent.js';
 import { PatchEngine } from './patchEngine.js';
+import { WorkflowOrchestrator } from './workflows.js';
 
 export interface BackendOptions {
   dbPath: string;
@@ -49,6 +50,7 @@ export class HexwrightBackend {
   readonly contextAssembler: ContextAssembler;
   readonly patchEngine: PatchEngine;
   readonly agent: MalvekAgent;
+  readonly workflows: WorkflowOrchestrator;
   readonly startupRecovery: RecoveryReport;
 
   private readonly eventListeners = new Set<(event: WorkbenchEvent) => void>();
@@ -92,6 +94,16 @@ export class HexwrightBackend {
       this.taskRunner,
       this.localInference,
       emit
+    );
+    this.workflows = new WorkflowOrchestrator(
+      this.storage,
+      this.providers,
+      this.fs,
+      this.git,
+      this.patchEngine,
+      this.taskRunner,
+      this.localInference,
+      this.agent
     );
 
     // Reconcile interrupted runs/tasks on startup without replaying commands
@@ -376,6 +388,7 @@ export class HexwrightBackend {
   }
 
   async shutdown(): Promise<void> {
+    await this.workflows.shutdown();
     this.watcher.closeAll();
     this.terminal.killAll();
     this.taskRunner.stopAll();

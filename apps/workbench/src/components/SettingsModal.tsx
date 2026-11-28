@@ -117,6 +117,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [headers, setHeaders] = useState<Array<{ name: string; value: string; secretRef?: string | null; isSecret: boolean }>>([]);
   const [capStreaming, setCapStreaming] = useState(true);
   const [capToolCalls, setCapToolCalls] = useState(true);
+  const [capImageInput, setCapImageInput] = useState(false);
   const [capModelListing, setCapModelListing] = useState(true);
   const [capUsage, setCapUsage] = useState(true);
   const [capContextSize, setCapContextSize] = useState(32768);
@@ -180,6 +181,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     );
     setCapStreaming(p.capabilities.streaming);
     setCapToolCalls(p.capabilities.toolCalls);
+    setCapImageInput(Boolean(p.capabilities.imageInput));
     setCapModelListing(p.capabilities.modelListing);
     setCapUsage(p.capabilities.usageReporting);
     setCapContextSize(p.capabilities.contextSize);
@@ -286,8 +288,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             isSecret: h.isSecret
           })),
         capabilities: {
+          text: true,
           streaming: capStreaming,
           toolCalls: capToolCalls,
+          imageInput: capImageInput,
           modelListing: capModelListing,
           usageReporting: capUsage,
           contextSize: protocol === 'local-gguf' ? ggufContextSize : capContextSize
@@ -789,6 +793,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       Native Tool Calls
                     </label>
                     <label style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                      <input type="checkbox" checked={capImageInput} onChange={(e) => setCapImageInput(e.target.checked)} />
+                      Image Input (Vision)
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
                       <input type="checkbox" checked={capModelListing} onChange={(e) => setCapModelListing(e.target.checked)} />
                       Model Listing
                     </label>
@@ -1269,24 +1277,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
               <div className="hw-card" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                 <label>
-                  <div style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)', marginBottom: 4 }}>IDE Display Name</div>
-                  <input
-                    className="hw-input"
-                    value={preferences.branding.ideName}
+                  <div style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)', marginBottom: 4 }}>
+                    Inline Tab-Completion Provider Profile (separate from main Malvek tasks)
+                  </div>
+                  <select
+                    className="hw-select"
+                    value={preferences.inlineProviderProfileId ?? ''}
                     onChange={(e) =>
-                      void onUpdatePreferences({ branding: { ...preferences.branding, ideName: e.target.value || 'Hexwright' } })
+                      void onUpdatePreferences({
+                        inlineProviderProfileId: e.target.value || null,
+                        inlineModelId: profiles.find((p) => p.id === e.target.value)?.modelId ?? null
+                      })
                     }
-                  />
+                  >
+                    <option value="">Use active workspace model</option>
+                    {profiles.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        [{p.isLocal ? 'Local' : 'Hosted'}] {p.displayName} ({p.modelId})
+                      </option>
+                    ))}
+                  </select>
                 </label>
                 <label>
-                  <div style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)', marginBottom: 4 }}>Agent Display Name</div>
-                  <input
-                    className="hw-input"
-                    value={preferences.branding.agentName}
-                    onChange={(e) =>
-                      void onUpdatePreferences({ branding: { ...preferences.branding, agentName: e.target.value || 'Malvek' } })
-                    }
-                  />
+                  <div style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)', marginBottom: 4 }}>IDE / Agent Display Names</div>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <input
+                      className="hw-input"
+                      value={preferences.branding.ideName}
+                      onChange={(e) =>
+                        void onUpdatePreferences({ branding: { ...preferences.branding, ideName: e.target.value || 'Hexwright' } })
+                      }
+                    />
+                    <input
+                      className="hw-input"
+                      value={preferences.branding.agentName}
+                      onChange={(e) =>
+                        void onUpdatePreferences({ branding: { ...preferences.branding, agentName: e.target.value || 'Malvek' } })
+                      }
+                    />
+                  </div>
                 </label>
               </div>
 

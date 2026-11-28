@@ -8,7 +8,7 @@
     "apps/*"
   ],
   "scripts": {
-    "build:packages": "npm run build -w @hexwright/contracts && npm run build -w @hexwright/storage && npm run build -w @hexwright/providers && npm run build -w @hexwright/runtime && npm run build -w @hexwright/core",
+    "build:packages": "npm run build -w @hexwright/contracts && npm run build -w @hexwright/storage && npm run build -w @hexwright/providers && npm run build -w @hexwright/runtime && npm run build -w @hexwright/core && npm run build -w @hexwright/cli",
     "build:workbench": "npm run build -w @hexwright/workbench",
     "build:desktop": "npm run build -w @hexwright/desktop",
     "build": "npm run build:packages && npm run build:workbench && npm run build:desktop",

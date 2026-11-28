@@ -435,6 +435,115 @@ function registerAllHandlers(b: HexwrightBackend): void {
   registerIpcHandler(IPC_CHANNELS.TASK_LIST, IpcSchemas[IPC_CHANNELS.TASK_LIST], ({ workspaceId }) =>
     b.storage.listTaskRuns(workspaceId)
   );
+
+  // Workflows: Worktree Inbox, Artifacts, Scheduler, Customization, MCP, Browser, Inline Completion, Fork/Rewind
+  registerIpcHandler(IPC_CHANNELS.INBOX_LIST_TASKS, IpcSchemas[IPC_CHANNELS.INBOX_LIST_TASKS], (req) =>
+    b.storage.listBackgroundTasks(req?.workspaceId)
+  );
+  registerIpcHandler(IPC_CHANNELS.INBOX_START_TASK, IpcSchemas[IPC_CHANNELS.INBOX_START_TASK], (req) =>
+    b.workflows.startBackgroundTask({ ...req, runInBackground: true })
+  );
+  registerIpcHandler(IPC_CHANNELS.INBOX_STEER_TASK, IpcSchemas[IPC_CHANNELS.INBOX_STEER_TASK], (req) =>
+    b.workflows.steerBackgroundTask(req.taskId, req.content, req.kind, req.anchor)
+  );
+  registerIpcHandler(IPC_CHANNELS.INBOX_APPLY_TASK, IpcSchemas[IPC_CHANNELS.INBOX_APPLY_TASK], ({ taskId }) =>
+    b.workflows.applyBackgroundTask(taskId)
+  );
+  registerIpcHandler(IPC_CHANNELS.INBOX_DISCARD_TASK, IpcSchemas[IPC_CHANNELS.INBOX_DISCARD_TASK], ({ taskId }) =>
+    b.workflows.discardBackgroundTask(taskId)
+  );
+  registerIpcHandler(IPC_CHANNELS.INBOX_STOP_TASK, IpcSchemas[IPC_CHANNELS.INBOX_STOP_TASK], ({ taskId }) => ({
+    stopped: b.workflows.stopBackgroundTask(taskId)
+  }));
+  registerIpcHandler(IPC_CHANNELS.ARTIFACT_LIST, IpcSchemas[IPC_CHANNELS.ARTIFACT_LIST], (req) =>
+    b.storage.listArtifacts(req)
+  );
+  registerIpcHandler(IPC_CHANNELS.ARTIFACT_CREATE, IpcSchemas[IPC_CHANNELS.ARTIFACT_CREATE], (req) =>
+    b.storage.createArtifact({
+      workspaceId: req.workspaceId,
+      sessionId: req.sessionId ?? null,
+      taskId: req.taskId ?? null,
+      runId: req.runId ?? null,
+      kind: req.kind,
+      title: req.title,
+      content: req.content,
+      linkedDiffId: req.linkedDiffId ?? null,
+      linkedTaskRunId: req.linkedTaskRunId ?? null,
+      linkedBrowserRunId: req.linkedBrowserRunId ?? null
+    })
+  );
+  registerIpcHandler(IPC_CHANNELS.ARTIFACT_COMMENT, IpcSchemas[IPC_CHANNELS.ARTIFACT_COMMENT], (req) =>
+    b.workflows.commentOnArtifact(req)
+  );
+  registerIpcHandler(IPC_CHANNELS.JOB_LIST, IpcSchemas[IPC_CHANNELS.JOB_LIST], (req) =>
+    b.storage.listScheduledJobs(req?.workspaceId)
+  );
+  registerIpcHandler(IPC_CHANNELS.JOB_SAVE, IpcSchemas[IPC_CHANNELS.JOB_SAVE], (req) =>
+    b.storage.saveScheduledJob({
+      id: req.id,
+      workspaceId: req.workspaceId,
+      name: req.name,
+      jobKind: req.jobKind,
+      promptOrCommand: req.promptOrCommand,
+      providerProfileId: req.providerProfileId ?? null,
+      modelId: req.modelId ?? null,
+      intervalMinutes: req.intervalMinutes,
+      missedRunPolicy: req.missedRunPolicy,
+      enabled: req.enabled,
+      nextRunAt: req.nextRunAt ?? new Date(Date.now() + req.intervalMinutes * 60_000).toISOString()
+    })
+  );
+  registerIpcHandler(IPC_CHANNELS.JOB_DELETE, IpcSchemas[IPC_CHANNELS.JOB_DELETE], ({ jobId }) => {
+    b.storage.deleteScheduledJob(jobId);
+    return { deleted: true };
+  });
+  registerIpcHandler(IPC_CHANNELS.JOB_TICK, IpcSchemas[IPC_CHANNELS.JOB_TICK], (req) =>
+    b.workflows.tickScheduledJobs(req?.nowIso)
+  );
+  registerIpcHandler(IPC_CHANNELS.CUSTOMIZATION_GET, IpcSchemas[IPC_CHANNELS.CUSTOMIZATION_GET], ({ workspaceId }) =>
+    b.workflows.getCustomization(workspaceId)
+  );
+  registerIpcHandler(
+    IPC_CHANNELS.CUSTOMIZATION_SET_TRUST,
+    IpcSchemas[IPC_CHANNELS.CUSTOMIZATION_SET_TRUST],
+    ({ workspaceId, trusted }) => ({ trusted: b.storage.setWorkspaceTrust(workspaceId, trusted) })
+  );
+  registerIpcHandler(
+    IPC_CHANNELS.CUSTOMIZATION_SET_HOOK,
+    IpcSchemas[IPC_CHANNELS.CUSTOMIZATION_SET_HOOK],
+    ({ workspaceId, hookId, enabled }) => {
+      b.storage.setHookEnabled(workspaceId, hookId, enabled);
+      return { ok: true };
+    }
+  );
+  registerIpcHandler(IPC_CHANNELS.MCP_SAVE_SERVER, IpcSchemas[IPC_CHANNELS.MCP_SAVE_SERVER], (req) =>
+    b.storage.saveMcpServer(req)
+  );
+  registerIpcHandler(IPC_CHANNELS.MCP_DELETE_SERVER, IpcSchemas[IPC_CHANNELS.MCP_DELETE_SERVER], ({ serverId }) => {
+    b.storage.deleteMcpServer(serverId);
+    return { deleted: true };
+  });
+  registerIpcHandler(IPC_CHANNELS.MCP_LIST_TOOLS, IpcSchemas[IPC_CHANNELS.MCP_LIST_TOOLS], ({ workspaceId, serverId }) =>
+    b.workflows.listMcpTools(workspaceId, serverId)
+  );
+  registerIpcHandler(IPC_CHANNELS.MCP_CALL_TOOL, IpcSchemas[IPC_CHANNELS.MCP_CALL_TOOL], (req) =>
+    b.workflows.callMcpTool(req.workspaceId, req.serverId, req.toolName, req.args)
+  );
+  registerIpcHandler(IPC_CHANNELS.BROWSER_VERIFY, IpcSchemas[IPC_CHANNELS.BROWSER_VERIFY], (req) =>
+    b.workflows.verifyBrowser(req)
+  );
+  registerIpcHandler(IPC_CHANNELS.BROWSER_LIST, IpcSchemas[IPC_CHANNELS.BROWSER_LIST], ({ workspaceId }) =>
+    b.storage.listBrowserVerifications(workspaceId)
+  );
+  registerIpcHandler(IPC_CHANNELS.INLINE_COMPLETE, IpcSchemas[IPC_CHANNELS.INLINE_COMPLETE], (req) =>
+    b.workflows.inlineComplete(req)
+  );
+  registerIpcHandler(IPC_CHANNELS.SESSION_FORK, IpcSchemas[IPC_CHANNELS.SESSION_FORK], ({ sessionId, upToMessageId, title }) =>
+    b.storage.forkSession(sessionId, upToMessageId, title)
+  );
+  registerIpcHandler(IPC_CHANNELS.PATCH_REWIND_PREVIEW, IpcSchemas[IPC_CHANNELS.PATCH_REWIND_PREVIEW], (req) =>
+    b.workflows.previewRewind(req.proposalId, req.openBuffers)
+  );
 }
 
 app.whenReady().then(() => {
