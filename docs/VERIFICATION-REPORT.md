@@ -9,7 +9,7 @@
 
 | Artifact / Command | Path / Command | Status |
 |---|---|---|
-| Windows NSIS Installer | `release/Hexwright-Setup-1.0.0-x64.exe` (100,552,894 bytes) | **Built & Verified** |
+| Windows NSIS Installer | `release/Hexwright-Setup-1.0.0-x64.exe` (100,556,482 bytes) | **Built & Verified** |
 | Packaged Desktop Executable | `release/win-unpacked/Hexwright.exe` (201,233,408 bytes) | **Launched & E2E Verified** |
 | Malvek CLI Entry Point | `apps/cli/dist/index.js` (`malvek` / `npm run cli -- ...`) | **Built & Verified** |
 | Development Launch | `npm run build && npm run dev` | **Verified** |
@@ -25,7 +25,7 @@ Command executed:
 ```powershell
 npm run build:packages; npm test
 ```
-Observed result: **6 test files passed, 26 / 26 tests passed (52.37s)**, strict TypeScript compilation across all 8 workspace packages (`contracts`, `storage`, `providers`, `runtime`, `core`, `cli`, `workbench`, `desktop`) and Vite offline renderer bundle (2,688 modules, Monaco workers + xterm.js bundled locally with zero CDN calls) exited `0`.
+Observed result: **6 test files passed, 27 / 27 tests passed (38.18s)**, strict TypeScript compilation across all 8 workspace packages (`contracts`, `storage`, `providers`, `runtime`, `core`, `cli`, `workbench`, `desktop`) and Vite offline renderer bundle (2,688 modules, Monaco workers + xterm.js bundled locally with zero CDN calls) exited `0`.
 
 | Acceptance Area | Verification Check | Suite / Test | Observed Result |
 |---|---|---|---|
@@ -35,7 +35,7 @@ Observed result: **6 test files passed, 26 / 26 tests passed (52.37s)**, strict 
 | **Git & Non-Git Folders** | Folder without `.git` reports `isGitRepo: false` cleanly; Git repo stages `a.txt` and commits it while `b.txt` remains unstaged; Git branch listing, create/checkout (`feature/top5`), invalid branch rejection, and commit log (`getLog`) | `tests/runtime.test.ts` | **PASS** (5,292ms) |
 | **Interactive Terminal** | Real ConPTY PowerShell spawn (`@lydell/node-pty`), resize (`110x30`), interactive command output (`HEXWRIGHT_PTY_ALIVE`) | `tests/runtime.test.ts` | **PASS** (1,454ms) |
 | **Isolated Task Runner** | Env allowlist hides `OPENAI_API_KEY`; `HEXWRIGHT_NETWORK_DISABLED=1`; captures real exit codes (`0` and `3`); cancels running child process cleanly | `tests/runtime.test.ts` | **PASS** (1,328ms) |
-| **Provider Compatibility** | Custom URL prefix preservation (`/custom/prefix/v1/chat/completions`), Azure `?api-version=` query param preservation, full-URL deduplication, OpenAI streaming & non-streaming, streamed tool calls, missing `/models` fallback, unknown usage reporting, invalid key `PROVIDER_AUTH_ERROR`, pre-response transient 503 retry, mid-stream disconnect `PROVIDER_STREAM_INTERRUPTED` preserving partial output, Anthropic Messages streaming & `tool_use`, custom third-party wire protocol adapter, strict `OFFLINE_BLOCKED`, text-only patch parser | `tests/providers.test.ts` | **PASS** (10/10, 462ms) |
+| **Provider Compatibility & Multimodal Matrix** | Custom URL prefix preservation (`/custom/prefix/v1/chat/completions`), Azure `?api-version=` query param preservation, full-URL deduplication, OpenAI streaming & non-streaming, streamed tool calls, missing `/models` fallback, unknown usage reporting, invalid key `PROVIDER_AUTH_ERROR`, pre-response transient 503 retry, mid-stream disconnect `PROVIDER_STREAM_INTERRUPTED` preserving partial output, Anthropic Messages streaming & `tool_use`, custom third-party wire protocol adapter, strict `OFFLINE_BLOCKED`, text-only patch parser, multimodal `imageInput` vision payloads on OpenAI & Anthropic with safe text-only fallback | `tests/providers.test.ts` | **PASS** (11/11, 471ms) |
 | **SQLite, Vault & Recovery** | Schema migrations (`v3`), two independent workspaces preserve distinct providers & permissions after restart, API keys & secret headers retained across profile edits, `clearApiKey` removes vault key, zero plaintext secrets in SQLite / chat logs / exported settings JSON, restart recovery marks active runs & tasks `interrupted` without replaying commands | `tests/storage.test.ts` | **PASS** (2/2, 137ms) |
 | **Malvek Agent & Two-File Regression** | Seeded two-file regression (`src/pricing.mjs` + `src/invoice.mjs`) fails initially → Ask cites exact file & line ranges → Build fixes both files and runs real Node test (`exitCode: 0`, `ALL_FIXTURE_TESTS_PASSED`) → developer makes later unrelated edit (`EUR-HUMAN-EDIT`) → Selective Undo reverts only Malvek's fix while preserving the unrelated human edit | `tests/core.test.ts` | **PASS** (879ms) |
 | **Concurrency, WAL & Policy** | Overlapping user edit opens conflict before writing disk; simulated mid-apply crash rolls back earlier written files from WAL checkpoint; `read-only` mode denies `propose_patch`; duplicate tool calls deduplicated; text-only model generates reviewable patch; local-to-hosted switch requires explicit confirmation after payload preview; Stop cancels active streaming run | `tests/core.test.ts` | **PASS** (3/3, 1,255ms) |

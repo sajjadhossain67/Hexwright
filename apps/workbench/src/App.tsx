@@ -25,11 +25,13 @@ import {
   GitBranchInfo,
   GitCommitEntry,
   GitRepoState,
+  ImageAttachment,
   LocalRuntimeStatus,
   MessageRecord,
   PatchProposal,
   ProjectSearchMatch,
   ProviderProfile,
+  RewindPreview,
   RunRecord,
   SessionRecord,
   SymbolLocation,
@@ -107,6 +109,8 @@ export const App: React.FC = () => {
   const [prompt, setPrompt] = useState('');
   const [pinnedFiles, setPinnedFiles] = useState<string[]>([]);
   const [excludedFiles, setExcludedFiles] = useState<string[]>([]);
+  const [attachedImages, setAttachedImages] = useState<ImageAttachment[]>([]);
+  const [rewindPreview, setRewindPreview] = useState<RewindPreview | null>(null);
   const [contextPreview, setContextPreview] = useState<ContextPreview | null>(null);
   const [reviewingProposal, setReviewingProposal] = useState<PatchProposal | null>(null);
   const [conflictReview, setConflictReview] = useState<ActiveConflictReview | null>(null);
@@ -596,8 +600,30 @@ export const App: React.FC = () => {
       const modelId = selectedModelId || profile?.modelId || '';
       if (!modelId) return;
 
-      const userPrompt = effectivePrompt;
-      if (!promptOverride) setPrompt('');
+      let userPrompt = effectivePrompt;
+      if (/(?:^|\s)@git\b/.test(userPrompt)) {
+        try {
+          const diff = await ipc.gitDiff(workspace.id, undefined, false);
+          if (diff.trim()) {
+            userPrompt += `\n\n### Attached @git Working-Tree Diff\n\`\`\`diff\n${diff.slice(0, 12000)}\n\`\`\``;
+          }
+        } catch {
+          // non-Git workspace
+        }
+      }
+      if (/(?:^|\s)@problems\b/.test(userPrompt) && diagnostics.length > 0) {
+        const diagText = diagnostics
+          .slice(0, 30)
+          .map((d) => `- [${d.severity.toUpperCase()}] ${d.relativePath}:${d.startLine}:${d.startColumn} TS${d.code}: ${d.message}`)
+          .join('\n');
+        userPrompt += `\n\n### Attached @problems Diagnostics\n${diagText}`;
+      }
+
+      const imgsToSend = attachedImages.length > 0 ? [...attachedImages] : undefined;
+      if (!promptOverride) {
+        setPrompt('');
+        setAttachedImages([]);
+      }
       setStreamingText('');
       try {
         const res = await ipc.startRun({
@@ -617,6 +643,7 @@ export const App: React.FC = () => {
             version: b.version,
             isDirty: b.isDirty
           })),
+          images: imgsToSend,
           confirmedHostedSwitch
         });
         setActiveSessionId(res.sessionId);
@@ -645,6 +672,8 @@ export const App: React.FC = () => {
       selection,
       pinnedFiles,
       excludedFiles,
+      attachedImages,
+      diagnostics,
       loadSession,
       refreshWorkspaceData,
       showToast
@@ -1243,6 +1272,9 @@ export const App: React.FC = () => {
             workspaceFiles={workspaceFiles}
             pinnedFiles={pinnedFiles}
             excludedFiles={excludedFiles}
+            attachedImages={attachedImages}
+            onAddImage={(img) => setAttachedImages((prev) => [...prev, img])}
+            onRemoveImage={(idx) => setAttachedImages((prev) => prev.filter((_, i) => i !== idx))}
             onTogglePinFile={(rel) =>
               setPinnedFiles((prev) => (prev.includes(rel) ? prev.filter((x) => x !== rel) : [...prev, rel]))
             }
@@ -1262,6 +1294,18 @@ export const App: React.FC = () => {
             }}
             onApplyProposal={(id) => handleApplyProposal(id)}
             onUndoProposal={handleUndoProposal}
+            onPreviewRewind={async (proposalId) => {
+              const prev = await ipc.previewRewind(
+                proposalId,
+                buffersRef.current.map((b) => ({
+                  relativePath: b.relativePath,
+                  content: b.content,
+                  version: b.version,
+                  isDirty: b.isDirty
+                }))
+              );
+              setRewindPreview(prev);
+            }}
             onRejectProposal={async (id) => {
               await ipc.rejectPatch(id);
             }}
@@ -1296,11 +1340,97 @@ export const App: React.FC = () => {
           {activePath && (
             <span>{buffers.find((b) => b.relativePath === activePath)?.language.toUpperCase() ?? ''}</span>
           )}
+          <span>
+            Tab:{' '}
+            {(() => {
+              const inlineProf = preferences.inlineProviderProfileId
+                ? profiles.find((p) => p.id === preferences.inlineProviderProfileId)
+                : activeProfile;
+              return inlineProf
+                ? `${inlineProf.displayName} (${preferences.inlineModelId || inlineProf.modelId})${inlineProf.isLocal ? ' [Local]' : ''}`
+                : 'Off';
+            })()}
+          </span>
           <span>Theme: {preferences.theme === 'glass-dark' ? 'Liquid Glass Dark' : 'Liquid Glass Light'}</span>
           <span>Vault: {vaultBackend}</span>
           <span>{activePath ?? 'No file open'}</span>
         </div>
       </footer>
+
+      {/* Liquid Glass Checkpoint Rewind Preview Modal */}
+      {rewindPreview && (
+        <div
+          className="hw-modal-backdrop"
+          onClick={() => setRewindPreview(null)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Checkpoint Rewind Preview"
+        >
+          <div className="hw-modal" style={{ width: 'min(820px, 92vw)' }} onClick={(e) => e.stopPropagation()} data-testid="rewind-preview-modal">
+            <div className="hw-pane-header" style={{ padding: '12px 16px' }}>
+              <strong>Checkpoint Rewind Preview</strong>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  type="button"
+                  className="hw-btn hw-btn-primary"
+                  onClick={async () => {
+                    const pid = rewindPreview.proposalId;
+                    setRewindPreview(null);
+                    await handleUndoProposal(pid);
+                  }}
+                  data-testid="btn-confirm-rewind"
+                >
+                  Confirm Selective Rewind
+                </button>
+                <button type="button" className="hw-btn" onClick={() => setRewindPreview(null)}>
+                  Cancel
+                </button>
+              </div>
+            </div>
+            <div className="hw-scroll" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {rewindPreview.externalEffectsOutsideCheckpoint.length > 0 && (
+                <div className="hw-banner-warn">
+                  <strong>External Side Effects Outside Checkpoint (will not be automatically reversed):</strong>
+                  <ul style={{ margin: '6px 0 0 18px', padding: 0 }}>
+                    {rewindPreview.externalEffectsOutsideCheckpoint.map((ef, i) => (
+                      <li key={i}>{ef}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {rewindPreview.files.map((f) => (
+                <div key={f.relativePath} className="hw-card">
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+                    <span className="hw-mono" style={{ fontWeight: 600 }}>{f.relativePath}</span>
+                    <div style={{ display: 'flex', gap: 4 }}>
+                      {f.hasLaterHumanEdit && <span className="hw-badge hw-badge-warn">Later human edit detected</span>}
+                      {f.hasConflict && <span className="hw-badge hw-badge-error">3-way conflict review required</span>}
+                    </div>
+                  </div>
+                  <div className="hw-mono" style={{ fontSize: 11.5, background: 'var(--hw-editor-surface)', borderRadius: 8, padding: 8, overflowX: 'auto' }}>
+                    {f.restoreDiff.split(/\r?\n/).map((line, i) => (
+                      <div
+                        key={i}
+                        className={
+                          line.startsWith('+') && !line.startsWith('+++')
+                            ? 'hw-diff-line-add'
+                            : line.startsWith('-') && !line.startsWith('---')
+                              ? 'hw-diff-line-del'
+                              : line.startsWith('@@')
+                                ? 'hw-diff-line-hunk'
+                                : ''
+                        }
+                      >
+                        {line || ' '}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
 
       <QuickOpenModal
         mode={quickOpenMode}

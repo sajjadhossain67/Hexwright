@@ -1,11 +1,14 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
   ChevronRight,
+  Copy,
   Download,
   Eye,
   FileDiff,
+  History,
+  ImagePlus,
   Pin,
   Plus,
   RotateCcw,
@@ -20,6 +23,7 @@ import {
   AgentMode,
   ContextPreview,
   EditorSelection,
+  ImageAttachment,
   MessageRecord,
   PatchProposal,
   ProviderProfile,
@@ -27,6 +31,79 @@ import {
   SessionRecord,
   ToolCallLog
 } from '@hexwright/contracts';
+
+/** Zero-dependency XSS-safe fenced code block renderer with one-click Copy */
+const MessageBody: React.FC<{ content: string }> = ({ content }) => {
+  const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
+  const parts: Array<{ type: 'text' | 'code'; lang?: string; value: string }> = [];
+  const regex = /```([A-Za-z0-9_+-]*)\r?\n([\s\S]*?)```/g;
+  let lastIdx = 0;
+  let m: RegExpExecArray | null;
+  while ((m = regex.exec(content)) !== null) {
+    if (m.index > lastIdx) {
+      parts.push({ type: 'text', value: content.slice(lastIdx, m.index) });
+    }
+    parts.push({ type: 'code', lang: m[1] || 'code', value: (m[2] ?? '').replace(/\n$/, '') });
+    lastIdx = regex.lastIndex;
+  }
+  if (lastIdx < content.length) {
+    parts.push({ type: 'text', value: content.slice(lastIdx) });
+  }
+  if (parts.length === 0) return <div>{content}</div>;
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+      {parts.map((part, idx) =>
+        part.type === 'text' ? (
+          <div key={idx} style={{ whiteSpace: 'pre-wrap' }}>
+            {part.value}
+          </div>
+        ) : (
+          <div
+            key={idx}
+            style={{
+              borderRadius: 10,
+              border: '1px solid var(--hw-border)',
+              background: 'var(--hw-editor-surface)',
+              overflow: 'hidden'
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                padding: '4px 8px',
+                borderBottom: '1px solid var(--hw-hairline)',
+                fontSize: 10.5,
+                color: 'var(--hw-text-muted)',
+                background: 'var(--hw-glass-subtle)'
+              }}
+            >
+              <span className="hw-mono">{part.lang}</span>
+              <button
+                type="button"
+                className="hw-btn hw-btn-ghost"
+                style={{ height: 20, padding: '0 6px', fontSize: 10.5 }}
+                onClick={() => {
+                  void navigator.clipboard?.writeText(part.value);
+                  setCopiedIdx(idx);
+                  setTimeout(() => setCopiedIdx((c) => (c === idx ? null : c)), 1800);
+                }}
+              >
+                {copiedIdx === idx ? <Check size={10} /> : <Copy size={10} />}
+                {copiedIdx === idx ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+            <pre className="hw-mono" style={{ margin: 0, padding: '8px 10px', fontSize: 11.5, overflowX: 'auto', lineHeight: 1.45 }}>
+              {part.value}
+            </pre>
+          </div>
+        )
+      )}
+    </div>
+  );
+};
 
 interface MalvekPanelProps {
   style?: React.CSSProperties;
@@ -57,6 +134,9 @@ interface MalvekPanelProps {
   workspaceFiles: string[];
   pinnedFiles: string[];
   excludedFiles: string[];
+  attachedImages: ImageAttachment[];
+  onAddImage: (img: ImageAttachment) => void;
+  onRemoveImage: (idx: number) => void;
   onTogglePinFile: (relPath: string) => void;
   onToggleExcludeFile: (relPath: string) => void;
   prompt: string;
@@ -67,6 +147,7 @@ interface MalvekPanelProps {
   onInspectProposal: (proposal: PatchProposal) => void;
   onApplyProposal: (proposalId: string) => Promise<void>;
   onUndoProposal: (proposalId: string) => Promise<void>;
+  onPreviewRewind: (proposalId: string) => Promise<void>;
   onRejectProposal: (proposalId: string) => Promise<void>;
   onForkAtMessage: (messageId: string) => Promise<void>;
   onCollapse: () => void;
@@ -102,6 +183,9 @@ export const MalvekPanel: React.FC<MalvekPanelProps> = ({
   workspaceFiles,
   pinnedFiles,
   excludedFiles,
+  attachedImages,
+  onAddImage,
+  onRemoveImage,
   onTogglePinFile,
   onToggleExcludeFile,
   prompt,
@@ -112,6 +196,7 @@ export const MalvekPanel: React.FC<MalvekPanelProps> = ({
   onInspectProposal,
   onApplyProposal,
   onUndoProposal,
+  onPreviewRewind,
   onRejectProposal,
   onForkAtMessage,
   onCollapse,
@@ -119,6 +204,7 @@ export const MalvekPanel: React.FC<MalvekPanelProps> = ({
 }) => {
   const [showContextDrawer, setShowContextDrawer] = useState(false);
   const [pendingHostedConfirm, setPendingHostedConfirm] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeProfile = profiles.find((p) => p.id === selectedProfileId) ?? null;
   const isRunning = Boolean(
@@ -313,7 +399,7 @@ export const MalvekPanel: React.FC<MalvekPanelProps> = ({
                 </button>
               )}
             </div>
-            <div>{m.content}</div>
+            <MessageBody content={m.content} />
             {m.citations.length > 0 && (
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 8 }}>
                 {m.citations.map((c, idx) => (
@@ -472,14 +558,24 @@ export const MalvekPanel: React.FC<MalvekPanelProps> = ({
                 </>
               )}
               {(p.status === 'applied' || p.status === 'partially_applied') && (
-                <button
-                  type="button"
-                  className="hw-btn"
-                  onClick={() => void onUndoProposal(p.id)}
-                  data-testid={`btn-undo-proposal-${p.id}`}
-                >
-                  <RotateCcw size={12} /> Undo Agent Edits
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="hw-btn"
+                    onClick={() => void onPreviewRewind(p.id)}
+                    data-testid={`btn-preview-rewind-${p.id}`}
+                  >
+                    <History size={12} /> Preview Rewind
+                  </button>
+                  <button
+                    type="button"
+                    className="hw-btn"
+                    onClick={() => void onUndoProposal(p.id)}
+                    data-testid={`btn-undo-proposal-${p.id}`}
+                  >
+                    <RotateCcw size={12} /> Undo Agent Edits
+                  </button>
+                </>
               )}
             </div>
           </div>
@@ -589,19 +685,37 @@ export const MalvekPanel: React.FC<MalvekPanelProps> = ({
           </div>
         )}
 
-        {/* @file Mention Autocomplete Dropdown */}
+        {/* @git, @problems & @file Mention Autocomplete Dropdown */}
         {(() => {
           const match = /(?:^|\s)@([^\s]*)$/.exec(prompt);
-          if (!match || workspaceFiles.length === 0) return null;
+          if (!match) return null;
           const q = (match[1] ?? '').toLowerCase();
-          const suggestions = workspaceFiles.filter((f) => f.toLowerCase().includes(q)).slice(0, 6);
-          if (suggestions.length === 0) return null;
+          const specialMentions = [
+            { token: 'git', label: '@git — Attach working-tree Git diff' },
+            { token: 'problems', label: '@problems — Attach active TS/JS diagnostics' }
+          ].filter((s) => s.token.includes(q));
+          const fileSuggestions = workspaceFiles.filter((f) => f.toLowerCase().includes(q)).slice(0, 6);
+          if (specialMentions.length === 0 && fileSuggestions.length === 0) return null;
           return (
             <div className="hw-card" style={{ margin: 0, padding: 6 }} data-testid="mention-autocomplete">
               <div style={{ fontSize: 10.5, color: 'var(--hw-text-muted)', marginBottom: 4 }}>
-                Attach & Pin File (@mention)
+                Attach Context (@git, @problems, or @file)
               </div>
-              {suggestions.map((rel) => (
+              {specialMentions.map((s) => (
+                <button
+                  key={s.token}
+                  type="button"
+                  className="hw-tree-row hw-mono"
+                  style={{ padding: '4px 8px', fontSize: 11.5, color: 'var(--hw-accent-bright)' }}
+                  onClick={() => {
+                    const replaced = prompt.replace(/@([^\s]*)$/, `@${s.token} `);
+                    onPromptChange(replaced);
+                  }}
+                >
+                  {s.label}
+                </button>
+              ))}
+              {fileSuggestions.map((rel) => (
                 <button
                   key={rel}
                   type="button"
@@ -620,15 +734,45 @@ export const MalvekPanel: React.FC<MalvekPanelProps> = ({
           );
         })()}
 
+        {/* Attached Vision Image Chips */}
+        {attachedImages.length > 0 && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }} data-testid="attached-images-strip">
+            {attachedImages.map((img, idx) => (
+              <span key={`${img.name ?? 'img'}-${idx}`} className="hw-badge" style={{ gap: 6 }}>
+                <img
+                  src={`data:${img.mimeType};base64,${img.dataBase64}`}
+                  alt={img.name || 'attachment'}
+                  style={{ width: 18, height: 18, borderRadius: 4, objectFit: 'cover' }}
+                />
+                <span>{img.name || `image-${idx + 1}`}</span>
+                <button
+                  type="button"
+                  className="hw-btn hw-btn-ghost hw-btn-icon"
+                  style={{ width: 14, height: 14 }}
+                  aria-label="Remove image"
+                  onClick={() => onRemoveImage(idx)}
+                >
+                  <X size={10} />
+                </button>
+              </span>
+            ))}
+            {activeProfile && !activeProfile.capabilities.imageInput && (
+              <span className="hw-badge hw-badge-warn" style={{ fontSize: 10.5 }}>
+                Text-only model: image omitted unless vision enabled
+              </span>
+            )}
+          </div>
+        )}
+
         <textarea
           className="hw-textarea"
           rows={3}
           placeholder={
             mode === 'ask'
-              ? `Ask ${agentName} about the selected code (type @file to pin)...`
+              ? `Ask ${agentName} about the selected code (@file, @git, @problems)...`
               : mode === 'plan'
-                ? `Ask ${agentName} to plan a multi-file change (type @file to pin)...`
-                : `Tell ${agentName} what bug to fix or feature to build (type @file to pin)...`
+                ? `Ask ${agentName} to plan a multi-file change (@file, @git, @problems)...`
+                : `Tell ${agentName} what bug to fix or feature to build (@file, @git, @problems)...`
           }
           value={prompt}
           onChange={(e) => onPromptChange(e.target.value)}
@@ -641,8 +785,42 @@ export const MalvekPanel: React.FC<MalvekPanelProps> = ({
           data-testid="input-malvek-prompt"
         />
 
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/png,image/jpeg,image/webp,image/gif"
+          style={{ display: 'none' }}
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = () => {
+              const res = String(reader.result || '');
+              const base64 = res.includes(',') ? res.split(',')[1] ?? '' : res;
+              if (base64) {
+                onAddImage({ name: file.name, mimeType: file.type || 'image/png', dataBase64: base64 });
+              }
+            };
+            reader.readAsDataURL(file);
+            e.target.value = '';
+          }}
+        />
+
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-          <span style={{ fontSize: 11, color: 'var(--hw-text-muted)' }}>Ctrl+Enter to send</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <button
+              type="button"
+              className="hw-btn hw-btn-ghost hw-btn-icon"
+              style={{ width: 26, height: 26 }}
+              title="Attach screenshot/image (uses model vision capability if enabled)"
+              aria-label="Attach image"
+              onClick={() => fileInputRef.current?.click()}
+              data-testid="btn-attach-image"
+            >
+              <ImagePlus size={13} />
+            </button>
+            <span style={{ fontSize: 11, color: 'var(--hw-text-muted)' }}>Ctrl+Enter to send</span>
+          </div>
           <div style={{ display: 'flex', gap: 6 }}>
             {isRunning && (
               <button

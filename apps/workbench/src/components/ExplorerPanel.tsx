@@ -163,12 +163,22 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({
     }
   };
 
+  const gitFileMap = new Map((gitState?.files ?? []).map((f) => [f.relativePath, f]));
+
   const renderNodes = (nodes: FileNode[], depth = 0): React.ReactNode =>
     nodes.map((node) => {
       const isDir = node.type === 'directory';
       const isOpen = expanded.has(node.relativePath);
       const isActive = activeFile === node.relativePath;
       const isDirty = dirtyFiles.has(node.relativePath);
+      const gitEntry = !isDir ? gitFileMap.get(node.relativePath) : undefined;
+      const gitBadge = gitEntry
+        ? gitEntry.untracked
+          ? 'U'
+          : gitEntry.staged && !gitEntry.unstaged
+            ? gitEntry.indexStatus
+            : gitEntry.workTreeStatus || gitEntry.indexStatus
+        : null;
 
       return (
         <div key={node.relativePath}>
@@ -198,6 +208,15 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
                 {node.name}
               </span>
+              {gitBadge && (
+                <span
+                  className={`hw-badge ${gitEntry?.staged && !gitEntry.unstaged ? 'hw-badge-local' : 'hw-badge-warn'}`}
+                  style={{ padding: '0 5px', fontSize: 9.5, lineHeight: '15px' }}
+                  title={`Git status: ${gitBadge}`}
+                >
+                  {gitBadge}
+                </span>
+              )}
               {isDirty && <span className="hw-dirty-dot" aria-label="Unsaved changes" />}
             </button>
             <div className="hw-tree-actions">
@@ -513,8 +532,20 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({
               </div>
 
               <div>
-                <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--hw-text-secondary)', marginBottom: 4 }}>
-                  STAGED ({stagedFiles.length})
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
+                  <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--hw-text-secondary)' }}>
+                    STAGED ({stagedFiles.length})
+                  </span>
+                  {stagedFiles.length > 0 && (
+                    <button
+                      type="button"
+                      className="hw-btn hw-btn-ghost"
+                      style={{ height: 20, fontSize: 10.5, padding: '0 6px' }}
+                      onClick={() => void onGitUnstage(stagedFiles.map((f) => f.relativePath))}
+                    >
+                      Unstage All
+                    </button>
+                  )}
                 </div>
                 {stagedFiles.map((f) => (
                   <div key={`staged-${f.relativePath}`} style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
@@ -541,8 +572,20 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({
               </div>
 
               <div>
-                <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--hw-text-secondary)', marginBottom: 4 }}>
-                  CHANGES ({unstagedFiles.length})
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
+                  <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--hw-text-secondary)' }}>
+                    CHANGES ({unstagedFiles.length})
+                  </span>
+                  {unstagedFiles.length > 0 && (
+                    <button
+                      type="button"
+                      className="hw-btn hw-btn-ghost"
+                      style={{ height: 20, fontSize: 10.5, padding: '0 6px' }}
+                      onClick={() => void onGitStage(unstagedFiles.map((f) => f.relativePath))}
+                    >
+                      Stage All
+                    </button>
+                  )}
                 </div>
                 {unstagedFiles.map((f) => (
                   <div key={`unstaged-${f.relativePath}`} style={{ display: 'flex', alignItems: 'center', gap: 4 }}>

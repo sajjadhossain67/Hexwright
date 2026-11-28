@@ -370,4 +370,66 @@ describe('Provider adapters conformance', () => {
     expect(edits[0]?.relativePath).toBe('src/math.ts');
     expect(edits[0]?.content).toContain('a + b');
   });
+
+  it('enforces multimodal imageInput capability matrix on OpenAI and Anthropic adapters with safe text-only fallback', async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      capturedBodies.push(parsed);
+      if (url.includes('/messages')) {
+        return new Response(
+          JSON.stringify({ stop_reason: 'end_turn', content: [{ type: 'text', text: 'OK' }], usage: { input_tokens: 1, output_tokens: 1 } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'OK' } }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const registry = new ProviderRegistry();
+    const img = { name: 'ui.png', mimeType: 'image/png', dataBase64: 'iVBORw0KGgo=' };
+
+    // 1. OpenAI with imageInput: true -> sends multimodal image_url block
+    const oaVision = makeProfile({
+      capabilities: { text: true, streaming: false, toolCalls: true, imageInput: true, modelListing: false, contextSize: 32768, usageReporting: true }
+    });
+    for await (const _ of registry.get('openai-compatible').chat(
+      { messages: [{ role: 'user', content: 'Check screenshot', images: [img] }] },
+      { profile: oaVision, modelId: 'gpt-4o', apiKey: 'k', headers: {}, fetchImpl: fakeFetch }
+    )) {}
+    const oaVisionMsg = (capturedBodies[0]!.messages as Array<{ content: unknown }>)[0]!;
+    expect(Array.isArray(oaVisionMsg.content)).toBe(true);
+    expect(JSON.stringify(oaVisionMsg.content)).toContain('data:image/png;base64,iVBORw0KGgo=');
+
+    // 2. OpenAI with imageInput: false -> strips binary image and adds text-only notice
+    const oaTextOnly = makeProfile({
+      capabilities: { text: true, streaming: false, toolCalls: false, imageInput: false, modelListing: false, contextSize: 8192, usageReporting: false }
+    });
+    for await (const _ of registry.get('openai-compatible').chat(
+      { messages: [{ role: 'user', content: 'Check screenshot', images: [img] }] },
+      { profile: oaTextOnly, modelId: 'qwen-local', headers: {}, fetchImpl: fakeFetch }
+    )) {}
+    const oaTextMsg = (capturedBodies[1]!.messages as Array<{ content: unknown }>)[0]!;
+    expect(typeof oaTextMsg.content).toBe('string');
+    expect(String(oaTextMsg.content)).toContain('text-only');
+    expect(String(oaTextMsg.content)).not.toContain('iVBORw0KGgo=');
+
+    // 3. Anthropic with imageInput: true -> sends native Anthropic base64 image block
+    const antVision = makeProfile({
+      protocol: 'anthropic-messages',
+      baseUrl: 'http://127.0.0.1:9999/v1',
+      capabilities: { text: true, streaming: false, toolCalls: true, imageInput: true, modelListing: false, contextSize: 32768, usageReporting: true }
+    });
+    for await (const _ of registry.get('anthropic-messages').chat(
+      { messages: [{ role: 'user', content: 'Inspect layout', images: [img] }] },
+      { profile: antVision, modelId: 'claude-sonnet', apiKey: 'k', headers: {}, fetchImpl: fakeFetch }
+    )) {}
+    const antVisionMsg = (capturedBodies[2]!.messages as Array<{ content: unknown }>)[0]!;
+    expect(Array.isArray(antVisionMsg.content)).toBe(true);
+    expect(JSON.stringify(antVisionMsg.content)).toContain('"type":"image"');
+    expect(JSON.stringify(antVisionMsg.content)).toContain('"media_type":"image/png"');
+  });
 });
