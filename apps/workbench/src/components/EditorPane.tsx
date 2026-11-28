@@ -14,9 +14,10 @@ import {
   DiagnosticItem,
   EditorBuffer,
   EditorSelection,
+  HoverInfo,
   PatchProposal,
   ThemeMode,
-  UndoConflict
+  WorkspaceSettings
 } from '@hexwright/contracts';
 import { attachVimController, VimModeState } from '../lib/vimController';
 
@@ -54,6 +55,10 @@ interface EditorPaneProps {
   onReloadFromDisk: (relativePath: string) => void;
   onSelectionChange: (sel: EditorSelection | null) => void;
   onGoToDefinition: (relativePath: string, line: number, column: number) => void;
+  onRequestHover: (relativePath: string, line: number, column: number) => Promise<HoverInfo | null>;
+  recentWorkspaces: WorkspaceSettings[];
+  onOpenRecentWorkspace: (rootPath: string) => void;
+  onOpenFolder: () => void;
   onCloseReview: () => void;
   onApplyProposal: (proposalId: string, acceptedHunkIds?: Record<string, string[]>) => Promise<void>;
   onRejectProposal: (proposalId: string) => Promise<void>;
@@ -89,6 +94,10 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   onReloadFromDisk,
   onSelectionChange,
   onGoToDefinition,
+  onRequestHover,
+  recentWorkspaces,
+  onOpenRecentWorkspace,
+  onOpenFolder,
   onCloseReview,
   onApplyProposal,
   onRejectProposal,
@@ -195,9 +204,28 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       }
     });
 
+    const hoverProviders = ['typescript', 'javascript'].map((lang) =>
+      monaco.languages.registerHoverProvider(lang, {
+        provideHover: async (_model, position) => {
+          const curPath = activePathRef.current;
+          if (!curPath) return null;
+          try {
+            const info = await onRequestHover(curPath, position.lineNumber, position.column);
+            if (!info || !info.contents) return null;
+            const contents: monaco.IMarkdownString[] = [{ value: `\`\`\`ts\n${info.contents}\n\`\`\`` }];
+            if (info.documentation) contents.push({ value: info.documentation });
+            return { contents };
+          } catch {
+            return null;
+          }
+        }
+      })
+    );
+
     return () => {
       changeSub.dispose();
       selSub.dispose();
+      for (const hp of hoverProviders) hp.dispose();
       ed.dispose();
       editorRef.current = null;
     };
@@ -630,10 +658,23 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
           <div ref={diffMountRef} style={{ flex: 1, minHeight: 0 }} />
         </div>
       ) : gitDiffPreview ? (
-        <div className="hw-scroll" style={{ padding: 12 }}>
-          <pre className="hw-mono" style={{ margin: 0, fontSize: 12, lineHeight: 1.5, whiteSpace: 'pre-wrap' }}>
-            {gitDiffPreview.diff || '(No diff output)'}
-          </pre>
+        <div className="hw-scroll" style={{ padding: 12, background: 'var(--hw-editor-surface)' }}>
+          <div className="hw-mono" style={{ fontSize: 12, lineHeight: 1.55 }}>
+            {(gitDiffPreview.diff || '(No diff output)').split(/\r?\n/).map((line, i) => {
+              const cls = line.startsWith('+') && !line.startsWith('+++')
+                ? 'hw-diff-line-add'
+                : line.startsWith('-') && !line.startsWith('---')
+                  ? 'hw-diff-line-del'
+                  : line.startsWith('@@')
+                    ? 'hw-diff-line-hunk'
+                    : '';
+              return (
+                <div key={i} className={cls} style={{ padding: '0 8px', whiteSpace: 'pre-wrap' }}>
+                  {line || ' '}
+                </div>
+              );
+            })}
+          </div>
         </div>
       ) : !activeBuffer ? (
         <div
@@ -643,16 +684,42 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
             flexDirection: 'column',
             alignItems: 'center',
             justifyContent: 'center',
-            gap: 10,
+            gap: 14,
             color: 'var(--hw-text-secondary)',
             padding: 24,
             textAlign: 'center'
           }}
         >
-          <div style={{ fontSize: 18, fontWeight: 650, color: 'var(--hw-text-primary)' }}>Ready to build</div>
-          <div style={{ maxWidth: 420, lineHeight: 1.55 }}>
+          <div style={{ fontSize: 19, fontWeight: 650, color: 'var(--hw-text-primary)', letterSpacing: '-0.02em' }}>
+            Ready to build
+          </div>
+          <div style={{ maxWidth: 440, lineHeight: 1.55 }}>
             Open a file from the Explorer on the left, press <kbd>Ctrl+Shift+P</kbd> for the Command Palette, or select a function and ask Malvek on the right.
           </div>
+          <button type="button" className="hw-btn hw-btn-primary" onClick={onOpenFolder}>
+            Open Repository Folder
+          </button>
+          {recentWorkspaces.length > 0 && (
+            <div className="hw-card" style={{ width: 'min(420px, 90%)', textAlign: 'left' }}>
+              <div style={{ fontSize: 11, fontWeight: 650, color: 'var(--hw-text-muted)', textTransform: 'uppercase', marginBottom: 6 }}>
+                Recent Workspaces
+              </div>
+              {recentWorkspaces.slice(0, 5).map((ws) => (
+                <button
+                  key={ws.id}
+                  type="button"
+                  className="hw-tree-row"
+                  style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 1 }}
+                  onClick={() => onOpenRecentWorkspace(ws.rootPath)}
+                >
+                  <span style={{ fontWeight: 600 }}>{ws.name}</span>
+                  <span className="hw-mono" style={{ fontSize: 11, color: 'var(--hw-text-muted)' }}>
+                    {ws.rootPath}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       ) : (
         <div style={{ flex: 1, minHeight: 0, display: 'flex', background: 'var(--hw-editor-surface)' }}>

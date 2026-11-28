@@ -38,12 +38,14 @@ function createWindow(): BrowserWindow {
   const prefs = backend!.getPreferences();
   const isWin = process.platform === 'win32';
 
+  const iconPath = path.join(__dirname, 'icon.png');
   const win = new BrowserWindow({
     width: 1480,
     height: 940,
     minWidth: 1024,
     minHeight: 680,
     show: false,
+    ...(fs.existsSync(iconPath) ? { icon: iconPath } : {}),
     backgroundColor: prefs.theme === 'glass-light' ? '#eef1f6' : '#0e1014',
     title: prefs.branding.ideName,
     titleBarStyle: isWin ? 'hidden' : 'hiddenInset',

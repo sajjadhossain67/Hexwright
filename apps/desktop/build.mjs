@@ -34,7 +34,7 @@ await build({
   external: ['electron']
 });
 
-// 3. Copy built workbench renderer assets into apps/desktop/dist/renderer for self-contained offline packaging
+// 3. Copy built workbench renderer assets & app icon into apps/desktop/dist for self-contained offline packaging
 const workbenchDist = path.resolve(__dirname, '..', 'workbench', 'dist');
 const rendererDest = path.join(distDir, 'renderer');
 if (fs.existsSync(workbenchDist)) {
@@ -43,6 +43,11 @@ if (fs.existsSync(workbenchDist)) {
   console.log('[desktop build] Copied workbench renderer assets to dist/renderer');
 } else {
   console.warn('[desktop build] Warning: apps/workbench/dist not found; run build:workbench first.');
+}
+
+const iconSrc = path.join(__dirname, 'build', 'icon.png');
+if (fs.existsSync(iconSrc)) {
+  fs.copyFileSync(iconSrc, path.join(distDir, 'icon.png'));
 }
 
 console.log('[desktop build] Built dist/main.mjs and dist/preload.cjs');

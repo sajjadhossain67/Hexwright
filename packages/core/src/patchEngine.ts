@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import fsSync from 'node:fs';
-import { applyPatch as applyUnifiedDiff, createTwoFilesPatch, merge as diffMerge, structuredPatch } from 'diff';
+import { applyPatch as applyUnifiedDiff, createTwoFilesPatch, structuredPatch } from 'diff';
 import {
   FilePatch,
   HexwrightError,
@@ -78,49 +78,14 @@ function threeWayMergeStrings(
   if (theirs === base) return { merged: ours, hasConflict: false };
   if (ours === theirs) return { merged: ours, hasConflict: false };
 
-  const structured = diffMerge(ours, theirs, base);
-  let hasConflict = false;
-  const outLines: string[] = [];
-
-  for (const hunk of structured.hunks) {
-    for (const line of hunk.lines) {
-      if (typeof line === 'string') {
-        outLines.push(line);
-      } else {
-        hasConflict = true;
-        const conflictObj = line as { conflict: true; mine: string[]; theirs: string[] };
-        outLines.push('<<<<<<< CURRENT (USER)');
-        outLines.push(...conflictObj.mine);
-        outLines.push('=======');
-        outLines.push(...conflictObj.theirs);
-        outLines.push('>>>>>>> AGENT');
-      }
-    }
-  }
-
-  // Fallback reconstruct when diffMerge returns hunks only for changed sections
-  // Perform exact full-file merge using diff3-style line merge for guaranteed full content fidelity
-  return fullThreeWayMerge(base, ours, theirs);
-}
-
-function fullThreeWayMerge(
-  base: string,
-  ours: string,
-  theirs: string
-): { merged: string; hasConflict: boolean } {
-  if (ours === base) return { merged: theirs, hasConflict: false };
-  if (theirs === base) return { merged: ours, hasConflict: false };
-  if (ours === theirs) return { merged: ours, hasConflict: false };
-
-  // Try applying the diff (base -> theirs) directly onto ours!
-  // If non-overlapping, applyPatch cleanly preserves all edits in ours!
+  // Apply the exact delta (base -> theirs) onto ours with zero fuzz so non-overlapping
+  // human edits are preserved cleanly, while overlapping lines trigger 3-way conflict review.
   const patchText = createTwoFilesPatch('a/file', 'b/file', base, theirs, '', '', { context: 2 });
   const applied = applyUnifiedDiff(ours, patchText, { fuzzFactor: 0 });
   if (applied !== false) {
     return { merged: applied, hasConflict: false };
   }
 
-  // Overlapping changes detected -> produce explicit conflict markers for 3-way review
   const conflictDoc = [
     '<<<<<<< CURRENT (USER)',
     ours,

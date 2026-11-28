@@ -19,6 +19,7 @@ import {
 import { FileNode, GitRepoState, ProjectSearchMatch } from '@hexwright/contracts';
 
 interface ExplorerPanelProps {
+  style?: React.CSSProperties;
   workspaceName: string | null;
   tree: FileNode[];
   activeFile: string | null;
@@ -40,6 +41,7 @@ interface ExplorerPanelProps {
 }
 
 export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({
+  style,
   workspaceName,
   tree,
   activeFile,
@@ -193,7 +195,7 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({
   const unstagedFiles = (gitState?.files ?? []).filter((f) => f.unstaged);
 
   return (
-    <aside className="hw-glass-pane hw-left-rail" aria-label="Workspace sidebar">
+    <aside className="hw-glass-pane hw-left-rail" style={style} aria-label="Workspace sidebar">
       <div className="hw-pane-header">
         <div className="hw-pill-segment" role="tablist" aria-label="Sidebar view">
           <button

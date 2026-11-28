@@ -212,10 +212,19 @@ try {
     { timeout: 10000 }
   );
 
-  // Verify fixed file passes the real test via Agent Task Output tab
+  // Verify fixed file passes the real test via Agent Task Output tab inside UI!
   const fixedContent = fs.readFileSync(path.join(fixtureRepo, 'src', 'pricing.mjs'), 'utf8');
   assert.ok(fixedContent.includes('subtotal - subtotal'), 'Expected patch to be written to disk');
   assert.ok(fixedContent.includes('US-KEEP'), 'Expected unrelated edit to remain');
+
+  await page.click('[data-testid="bottom-tab-tasks"]');
+  await page.fill('input[placeholder*="verification command"]', 'node test.mjs');
+  await page.click('button:has-text("Run")');
+  await page.waitForFunction(
+    () => document.body.innerText.includes('DESKTOP_E2E_TEST_PASSED') && document.body.innerText.includes('PASSED (exit 0)'),
+    null,
+    { timeout: 15000 }
+  );
 
   // Switch to Liquid Glass Light theme and verify document attribute + screenshot!
   await page.click('[data-testid="btn-toggle-theme"]');
@@ -238,6 +247,19 @@ try {
   const undoneContent = fs.readFileSync(path.join(fixtureRepo, 'src', 'pricing.mjs'), 'utf8');
   assert.ok(undoneContent.includes('subtotal + subtotal'), 'Expected agent fix to be undone');
   assert.ok(undoneContent.includes('US-KEEP'), 'Expected unrelated user edit to survive undo');
+
+  // Verify Git sidebar handles non-Git folder cleanly
+  await page.click('[data-testid="sidebar-tab-git"]');
+  await page.waitForFunction(() => document.body.innerText.includes('No Git metadata'), null, { timeout: 5000 });
+
+  // Verify Settings -> Appearance displays Liquid Glass Dark & Light cards
+  await page.click('[data-testid="btn-open-settings"]');
+  await page.waitForSelector('[data-testid="settings-modal"]');
+  await page.click('[data-testid="settings-tab-appearance"]');
+  await page.waitForSelector('[data-testid="theme-card-glass-dark"]');
+  await page.waitForSelector('[data-testid="theme-card-glass-light"]');
+  await page.screenshot({ path: path.join(screenshotDir, 'hexwright-settings-glass-light.png') });
+  await page.click('[data-testid="btn-close-settings"]');
 
   // Verify Command Palette opens
   await page.click('[data-testid="btn-command-palette"]');

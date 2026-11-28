@@ -29,6 +29,7 @@ import {
 } from '@hexwright/contracts';
 
 interface MalvekPanelProps {
+  style?: React.CSSProperties;
   agentName: string;
   workspaceId: string | null;
   mode: AgentMode;
@@ -37,6 +38,7 @@ interface MalvekPanelProps {
   selectedProfileId: string | null;
   selectedModelId: string;
   onSelectProvider: (profileId: string, modelId: string) => void;
+  onModelIdOverride: (modelId: string) => void;
   onOpenSettings: (tab?: 'models' | 'local' | 'workspace' | 'appearance') => void;
   sessions: SessionRecord[];
   activeSessionId: string | null;
@@ -58,7 +60,7 @@ interface MalvekPanelProps {
   onToggleExcludeFile: (relPath: string) => void;
   prompt: string;
   onPromptChange: (val: string) => void;
-  onSend: (confirmedHostedSwitch?: boolean) => Promise<void>;
+  onSend: (confirmedHostedSwitch?: boolean, promptOverride?: string) => Promise<void>;
   onStop: () => Promise<void>;
   onOpenCitation: (relativePath: string, line: number) => void;
   onInspectProposal: (proposal: PatchProposal) => void;
@@ -70,6 +72,7 @@ interface MalvekPanelProps {
 }
 
 export const MalvekPanel: React.FC<MalvekPanelProps> = ({
+  style,
   agentName,
   workspaceId,
   mode,
@@ -78,6 +81,7 @@ export const MalvekPanel: React.FC<MalvekPanelProps> = ({
   selectedProfileId,
   selectedModelId,
   onSelectProvider,
+  onModelIdOverride,
   onOpenSettings,
   sessions,
   activeSessionId,
@@ -129,7 +133,7 @@ export const MalvekPanel: React.FC<MalvekPanelProps> = ({
   };
 
   return (
-    <aside className="hw-glass-pane hw-right-agent" aria-label={`${agentName} coding agent panel`} data-testid="malvek-panel">
+    <aside className="hw-glass-pane hw-right-agent" style={style} aria-label={`${agentName} coding agent panel`} data-testid="malvek-panel">
       {/* Header */}
       <div className="hw-pane-header">
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -249,6 +253,18 @@ export const MalvekPanel: React.FC<MalvekPanelProps> = ({
             Models
           </button>
         </div>
+
+        {activeProfile && (
+          <input
+            className="hw-input hw-mono"
+            style={{ padding: '4px 8px', fontSize: 11.5 }}
+            aria-label="Model ID override"
+            placeholder="Model ID..."
+            value={selectedModelId}
+            onChange={(e) => onModelIdOverride(e.target.value)}
+            data-testid="input-agent-model-override"
+          />
+        )}
       </div>
 
       {/* Transcript & Proposals */}
@@ -346,6 +362,19 @@ export const MalvekPanel: React.FC<MalvekPanelProps> = ({
               {r.interruptedReason && (
                 <div className="hw-banner-warn" style={{ marginTop: 6 }}>
                   {r.interruptedReason}
+                </div>
+              )}
+              {(r.status === 'interrupted' || r.status === 'failed' || r.status === 'cancelled') && !isRunning && (
+                <div style={{ marginTop: 6 }}>
+                  <button
+                    type="button"
+                    className="hw-btn"
+                    style={{ height: 24, fontSize: 11 }}
+                    onClick={() => void onSend(true, r.prompt)}
+                    data-testid={`btn-retry-run-${r.id}`}
+                  >
+                    <RotateCcw size={11} /> Explicit Retry
+                  </button>
                 </div>
               )}
               {tcs.length > 0 && (

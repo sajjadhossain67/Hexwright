@@ -16,6 +16,7 @@
     'package.json'
   ],
   win: {
+    icon: 'build/icon.ico',
     target: [
       {
         target: 'nsis',
@@ -26,6 +27,8 @@
     artifactName: 'Hexwright-Setup-${version}-${arch}.${ext}'
   },
   nsis: {
+    installerIcon: 'build/icon.ico',
+    uninstallerIcon: 'build/icon.ico',
     oneClick: false,
     allowToChangeInstallationDirectory: true,
     perMachine: false,

@@ -6,6 +6,7 @@ import { DiagnosticItem, NamedTask, TaskExecutionResult, ThemeMode } from '@hexw
 import { ipc } from '../lib/ipc';
 
 interface TerminalPanelProps {
+  style?: React.CSSProperties;
   theme: ThemeMode;
   workspaceId: string | null;
   allowedTasks: NamedTask[];
@@ -18,6 +19,7 @@ interface TerminalPanelProps {
 }
 
 export const TerminalPanel: React.FC<TerminalPanelProps> = ({
+  style,
   theme,
   workspaceId,
   allowedTasks,
@@ -141,7 +143,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   };
 
   return (
-    <section className="hw-glass-pane hw-bottom-pane" aria-label="Terminal and task output">
+    <section className="hw-glass-pane hw-bottom-pane" style={style} aria-label="Terminal and task output">
       <div className="hw-pane-header">
         <div className="hw-pill-segment" role="tablist" aria-label="Bottom panel tabs">
           <button

@@ -232,34 +232,99 @@ textarea {
 }
 
 .hw-left-rail {
-  width: 272px;
-  min-width: 220px;
-  max-width: 380px;
+  min-width: 210px;
+  max-width: 440px;
+  flex-shrink: 0;
 }
 
 .hw-center-column {
   flex: 1;
-  min-width: 360px;
+  min-width: 340px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
   min-height: 0;
 }
 
 .hw-editor-pane {
   flex: 1;
-  min-height: 220px;
+  min-height: 200px;
 }
 
 .hw-bottom-pane {
-  height: 230px;
-  min-height: 150px;
+  min-height: 130px;
+  flex-shrink: 0;
 }
 
 .hw-right-agent {
-  width: 390px;
-  min-width: 320px;
-  max-width: 520px;
+  min-width: 300px;
+  max-width: 560px;
+  flex-shrink: 0;
+}
+
+/* Liquid Glass Resizable Split Handles */
+.hw-resizer-v {
+  width: 6px;
+  margin: 0 -2px;
+  cursor: col-resize;
+  position: relative;
+  flex-shrink: 0;
+  z-index: 5;
+}
+
+.hw-resizer-v::after {
+  content: '';
+  position: absolute;
+  top: 24%;
+  bottom: 24%;
+  left: 2px;
+  width: 2px;
+  border-radius: 99px;
+  background: transparent;
+  transition: background 150ms ease;
+}
+
+.hw-resizer-v:hover::after {
+  background: var(--hw-accent-bright);
+}
+
+.hw-resizer-h {
+  height: 6px;
+  margin: -1px 0;
+  cursor: row-resize;
+  position: relative;
+  flex-shrink: 0;
+  z-index: 5;
+}
+
+.hw-resizer-h::after {
+  content: '';
+  position: absolute;
+  left: 30%;
+  right: 30%;
+  top: 2px;
+  height: 2px;
+  border-radius: 99px;
+  background: transparent;
+  transition: background 150ms ease;
+}
+
+.hw-resizer-h:hover::after {
+  background: var(--hw-accent-bright);
+}
+
+.hw-diff-line-add {
+  background: var(--hw-success-bg);
+  color: var(--hw-success);
+}
+
+.hw-diff-line-del {
+  background: var(--hw-error-bg);
+  color: var(--hw-error);
+}
+
+.hw-diff-line-hunk {
+  color: var(--hw-accent-bright);
+  font-weight: 600;
 }
 
 /* Liquid Glass Pills & Buttons */

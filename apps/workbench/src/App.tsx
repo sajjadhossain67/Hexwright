@@ -44,6 +44,10 @@ export const App: React.FC = () => {
   const [vaultBackend, setVaultBackend] = useState('electron-safe-storage');
   const [isolationNote, setIsolationNote] = useState('');
   const [workspace, setWorkspace] = useState<WorkspaceSettings | null>(null);
+  const [recentWorkspaces, setRecentWorkspaces] = useState<WorkspaceSettings[]>([]);
+  const [leftWidth, setLeftWidth] = useState(268);
+  const [rightWidth, setRightWidth] = useState(392);
+  const [bottomHeight, setBottomHeight] = useState(224);
   const [tree, setTree] = useState<FileNode[]>([]);
   const [buffers, setBuffers] = useState<EditorBuffer[]>([]);
   const [activePath, setActivePath] = useState<string | null>(null);
@@ -190,6 +194,7 @@ export const App: React.FC = () => {
         await refreshProviders();
 
         const recent = await ipc.listWorkspaces();
+        setRecentWorkspaces(recent);
         if (recent[0]) {
           await openWorkspaceByPath(recent[0].rootPath);
         }
@@ -542,14 +547,15 @@ export const App: React.FC = () => {
   );
 
   const handleSendToMalvek = useCallback(
-    async (confirmedHostedSwitch = false) => {
-      if (!workspace || !selectedProfileId || !prompt.trim()) return;
+    async (confirmedHostedSwitch = false, promptOverride?: string) => {
+      const effectivePrompt = (promptOverride ?? prompt).trim();
+      if (!workspace || !selectedProfileId || !effectivePrompt) return;
       const profile = profiles.find((p) => p.id === selectedProfileId);
       const modelId = selectedModelId || profile?.modelId || '';
       if (!modelId) return;
 
-      const userPrompt = prompt.trim();
-      setPrompt('');
+      const userPrompt = effectivePrompt;
+      if (!promptOverride) setPrompt('');
       setStreamingText('');
       try {
         const res = await ipc.startRun({
@@ -693,6 +699,34 @@ export const App: React.FC = () => {
     [preferences, agentOpen, buffers, activePath, handleOpenFolderDialog, handleUpdatePreferences]
   );
 
+  const startDragResize = useCallback(
+    (axis: 'left' | 'right' | 'bottom', startEvent: React.MouseEvent) => {
+      startEvent.preventDefault();
+      const startX = startEvent.clientX;
+      const startY = startEvent.clientY;
+      const initLeft = leftWidth;
+      const initRight = rightWidth;
+      const initBottom = bottomHeight;
+
+      const onMove = (ev: MouseEvent) => {
+        if (axis === 'left') {
+          setLeftWidth(Math.max(210, Math.min(440, initLeft + (ev.clientX - startX))));
+        } else if (axis === 'right') {
+          setRightWidth(Math.max(300, Math.min(560, initRight - (ev.clientX - startX))));
+        } else {
+          setBottomHeight(Math.max(130, Math.min(460, initBottom - (ev.clientY - startY))));
+        }
+      };
+      const onUp = () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+      };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    },
+    [leftWidth, rightWidth, bottomHeight]
+  );
+
   const dirtySet = useMemo(() => new Set(buffers.filter((b) => b.isDirty).map((b) => b.relativePath)), [buffers]);
   const activeProfile = profiles.find((p) => p.id === selectedProfileId) ?? null;
 
@@ -782,6 +816,7 @@ export const App: React.FC = () => {
       {/* Main 3-Column Liquid Glass Workbench */}
       <div className="hw-body">
         <ExplorerPanel
+          style={{ width: leftWidth }}
           workspaceName={workspace?.name ?? null}
           tree={tree}
           activeFile={activePath}
@@ -839,6 +874,14 @@ export const App: React.FC = () => {
           }}
         />
 
+        <div
+          className="hw-resizer-v"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize sidebar"
+          onMouseDown={(e) => startDragResize('left', e)}
+        />
+
         <main className="hw-center-column">
           <EditorPane
             theme={preferences.theme}
@@ -873,6 +916,14 @@ export const App: React.FC = () => {
             onReloadFromDisk={(rel) => void handleReloadFromDisk(rel)}
             onSelectionChange={setSelection}
             onGoToDefinition={(rel, line, col) => void handleGoToDefinition(rel, line, col)}
+            onRequestHover={async (rel, line, col) => {
+              if (!workspace) return null;
+              const buf = buffersRef.current.find((b) => b.relativePath === rel);
+              return ipc.getHover(workspace.id, rel, line, col, buf?.content);
+            }}
+            recentWorkspaces={recentWorkspaces}
+            onOpenRecentWorkspace={(rootPath) => void openWorkspaceByPath(rootPath)}
+            onOpenFolder={() => void handleOpenFolderDialog()}
             onCloseReview={() => setReviewingProposal(null)}
             onApplyProposal={handleApplyProposal}
             onRejectProposal={async (id) => {
@@ -890,7 +941,16 @@ export const App: React.FC = () => {
             onVimStatusChange={setVimStatus}
           />
 
+          <div
+            className="hw-resizer-h"
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="Resize terminal panel"
+            onMouseDown={(e) => startDragResize('bottom', e)}
+          />
+
           <TerminalPanel
+            style={{ height: bottomHeight }}
             theme={preferences.theme}
             workspaceId={workspace?.id ?? null}
             allowedTasks={workspace?.allowedTasks ?? []}
@@ -917,21 +977,36 @@ export const App: React.FC = () => {
         </main>
 
         {agentOpen && (
-          <MalvekPanel
-            agentName={preferences.branding.agentName}
-            workspaceId={workspace?.id ?? null}
-            mode={agentMode}
-            onModeChange={setAgentMode}
-            profiles={profiles}
-            selectedProfileId={selectedProfileId}
-            selectedModelId={selectedModelId}
-            onSelectProvider={(profileId, modelId) => {
-              setSelectedProfileId(profileId);
-              setSelectedModelId(modelId);
-              if (workspace) {
-                void ipc.updateWorkspaceSettings({ workspaceId: workspace.id, providerProfileId: profileId, modelId });
-              }
-            }}
+          <>
+            <div
+              className="hw-resizer-v"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize Malvek panel"
+              onMouseDown={(e) => startDragResize('right', e)}
+            />
+            <MalvekPanel
+              style={{ width: rightWidth }}
+              agentName={preferences.branding.agentName}
+              workspaceId={workspace?.id ?? null}
+              mode={agentMode}
+              onModeChange={setAgentMode}
+              profiles={profiles}
+              selectedProfileId={selectedProfileId}
+              selectedModelId={selectedModelId}
+              onSelectProvider={(profileId, modelId) => {
+                setSelectedProfileId(profileId);
+                setSelectedModelId(modelId);
+                if (workspace) {
+                  void ipc.updateWorkspaceSettings({ workspaceId: workspace.id, providerProfileId: profileId, modelId });
+                }
+              }}
+              onModelIdOverride={(modelId) => {
+                setSelectedModelId(modelId);
+                if (workspace && selectedProfileId) {
+                  void ipc.updateWorkspaceSettings({ workspaceId: workspace.id, providerProfileId: selectedProfileId, modelId });
+                }
+              }}
             onOpenSettings={(t) => {
               setSettingsTab(t ?? 'models');
               setSettingsOpen(true);
@@ -998,6 +1073,7 @@ export const App: React.FC = () => {
             onCollapse={() => setAgentOpen(false)}
             recoveryInterruptedRuns={recoveryInterruptedRuns}
           />
+          </>
         )}
       </div>
 
