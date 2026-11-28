@@ -105,7 +105,9 @@ export class CredentialVault {
 
   redactText(input: string): string {
     let output = input;
-    for (const secret of this.knownSecretValues) {
+    // Sort longest-first so shorter prefix secrets never split longer secrets and leak their suffix
+    const sortedSecrets = [...this.knownSecretValues].sort((a, b) => b.length - a.length);
+    for (const secret of sortedSecrets) {
       if (secret.length >= 6) {
         output = output.split(secret).join('[REDACTED_SECRET]');
       }

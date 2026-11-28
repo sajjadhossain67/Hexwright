@@ -55,12 +55,22 @@ export function detectLanguageFromPath(filePath: string): string {
   return map[ext] ?? 'plaintext';
 }
 
+function escapesRoot(rel: string): boolean {
+  return rel === '..' || rel.startsWith(`..${path.sep}`) || rel.startsWith('../') || path.isAbsolute(rel);
+}
+
 export function resolveWorkspacePath(workspaceRoot: string, targetRelativePath: string): string {
+  if (targetRelativePath.includes('\0')) {
+    throw new HexwrightError(
+      'VALIDATION_ERROR',
+      `Invalid path "${targetRelativePath.replace(/\0/g, '\\0')}": null bytes are forbidden.`
+    );
+  }
   const resolvedRoot = path.resolve(workspaceRoot);
   const candidate = path.resolve(resolvedRoot, targetRelativePath);
   const rel = path.relative(resolvedRoot, candidate);
 
-  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+  if (escapesRoot(rel)) {
     throw new HexwrightError(
       'PATH_OUTSIDE_WORKSPACE',
       `Access denied: path "${targetRelativePath}" resolves outside workspace root.`
@@ -78,7 +88,7 @@ export function resolveWorkspacePath(workspaceRoot: string, targetRelativePath: 
     const realRoot = fsSync.realpathSync(resolvedRoot);
     const realCheck = fsSync.realpathSync(checkPath);
     const realRel = path.relative(realRoot, realCheck);
-    if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+    if (escapesRoot(realRel)) {
       throw new HexwrightError(
         'PATH_OUTSIDE_WORKSPACE',
         `Access denied: symlink path "${targetRelativePath}" escapes workspace root.`

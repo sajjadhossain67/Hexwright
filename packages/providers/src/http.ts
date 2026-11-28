@@ -29,6 +29,9 @@ export function joinEndpointUrl(baseUrl: string, suffixPath: string): string {
 export function isLoopbackUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
     const host = parsed.hostname.toLowerCase();
     return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
   } catch {
