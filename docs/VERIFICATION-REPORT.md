@@ -9,8 +9,8 @@
 
 | Artifact / Command | Path / Command | Status |
 |---|---|---|
-| Windows NSIS Installer | `release/Hexwright-Setup-1.0.0-x64.exe` (100,556,482 bytes) | **Built & Verified** |
-| Packaged Desktop Executable | `release/win-unpacked/Hexwright.exe` (201,233,408 bytes) | **Launched & E2E Verified** |
+| Windows NSIS Installer | `release/Hexwright-Setup-1.0.0-x64.exe` (100,557,779 bytes) | **Built & Verified** |
+| Packaged Desktop Executable | `release/win-unpacked/Hexwright.exe` (201,233,408 bytes) | **Launched & E2E Verified (0 console/page errors + verified standalone outside repo)** |
 | Malvek CLI Entry Point | `apps/cli/dist/index.js` (`malvek` / `npm run cli -- ...`) | **Built & Verified** |
 | Development Launch | `npm run build && npm run dev` | **Verified** |
 | Package Windows Installer | `$env:CSC_IDENTITY_AUTO_DISCOVERY='false'; npm run dist:win -w @hexwright/desktop` | **Verified (exit 0)** |

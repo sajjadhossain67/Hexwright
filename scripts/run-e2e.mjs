@@ -166,8 +166,15 @@ const launchOpts = usePackaged
 
 const electronApp = await electron.launch(launchOpts);
 
+const consoleErrors = [];
+const pageErrors = [];
+
 try {
   const page = await electronApp.firstWindow();
+  page.on('console', (m) => {
+    if (m.type() === 'error') consoleErrors.push(m.text());
+  });
+  page.on('pageerror', (e) => pageErrors.push(e.message));
   await page.waitForSelector('[data-testid="hexwright-workbench"]', { timeout: 25000 });
 
   // Open fixture folder directly via IPC (simulating folder picker selection)
@@ -358,8 +365,13 @@ try {
   await page.waitForSelector('[data-testid="command-palette"]');
   await page.keyboard.press('Escape');
 
+  assert.equal(pageErrors.length, 0, `Unexpected renderer page errors: ${pageErrors.join(' | ')}`);
+  assert.equal(consoleErrors.length, 0, `Unexpected renderer console errors: ${consoleErrors.join(' | ')}`);
+
   console.log('[E2E] ALL DESKTOP UI CHECKS PASSED!', {
     mode: usePackaged ? 'packaged-exe' : 'dev-electron',
+    consoleErrors: consoleErrors.length,
+    pageErrors: pageErrors.length,
     screenshots: [
       path.join(screenshotDir, 'hexwright-glass-dark.png'),
       path.join(screenshotDir, 'hexwright-diff-review-dark.png'),

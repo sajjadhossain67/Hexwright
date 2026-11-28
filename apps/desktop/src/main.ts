@@ -8,27 +8,72 @@ import { HexwrightBackend } from '@hexwright/core';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+// Ensure clean OS userData path (%APPDATA%\Hexwright instead of @hexwright/desktop)
+app.setName('Hexwright');
+
 let mainWindow: BrowserWindow | null = null;
 let backend: HexwrightBackend | null = null;
+
+function resolveDataDir(): string {
+  return process.env.HEXWRIGHT_DATA_DIR || app.getPath('userData');
+}
 
 function resolveDbPath(): string {
   if (process.env.HEXWRIGHT_DB_PATH) {
     return path.resolve(process.env.HEXWRIGHT_DB_PATH);
   }
-  const userDataDir = process.env.HEXWRIGHT_DATA_DIR || app.getPath('userData');
-  return path.join(userDataDir, 'hexwright.db');
+  return path.join(resolveDataDir(), 'hexwright.db');
+}
+
+function appendStartupLog(message: string): void {
+  try {
+    const dir = resolveDataDir();
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(path.join(dir, 'startup.log'), `[${new Date().toISOString()}] ${message}\n`, 'utf8');
+  } catch {
+    // ignore logging failure
+  }
+}
+
+process.on('uncaughtException', (err) => {
+  const detail = err instanceof Error ? err.stack || err.message : String(err);
+  appendStartupLog(`UNCAUGHT_EXCEPTION: ${detail}`);
+  if (app.isReady()) {
+    dialog.showErrorBox('Hexwright Startup Error', detail);
+  }
+});
+
+process.on('unhandledRejection', (reason) => {
+  const detail = reason instanceof Error ? reason.stack || reason.message : String(reason);
+  appendStartupLog(`UNHANDLED_REJECTION: ${detail}`);
+});
+
+// Single-instance guard for interactive desktop launches (skipped when isolated HEXWRIGHT_DATA_DIR is passed by tests)
+if (!process.env.HEXWRIGHT_DATA_DIR) {
+  const gotLock = app.requestSingleInstanceLock();
+  if (!gotLock) {
+    app.quit();
+  } else {
+    app.on('second-instance', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+      }
+    });
+  }
 }
 
 function getTitleBarOverlay(theme: 'glass-dark' | 'glass-light') {
   if (theme === 'glass-light') {
     return {
-      color: '#edf1f700',
+      color: '#eef2f8',
       symbolColor: '#141926',
       height: 44
     };
   }
   return {
-    color: '#0a0c1000',
+    color: '#141821',
     symbolColor: '#eef2f9',
     height: 44
   };
@@ -59,8 +104,34 @@ function createWindow(): BrowserWindow {
     }
   });
 
+  const revealWindow = () => {
+    if (win.isDestroyed()) return;
+    if (!win.isVisible()) win.show();
+    if (win.isMinimized()) win.restore();
+    win.focus();
+  };
+
   win.once('ready-to-show', () => {
-    win.show();
+    appendStartupLog('Window ready-to-show fired.');
+    revealWindow();
+  });
+
+  // Fallback reveal timer so a delayed GPU/DWM first-paint can never leave the window hidden
+  const fallbackReveal = setTimeout(() => {
+    if (!win.isDestroyed() && !win.isVisible()) {
+      appendStartupLog('Fallback reveal timer triggered.');
+      revealWindow();
+    }
+  }, 1500);
+  win.once('closed', () => clearTimeout(fallbackReveal));
+
+  win.webContents.on('did-fail-load', (_ev, code, desc, url) => {
+    appendStartupLog(`RENDERER_LOAD_FAILED (${code}): ${desc} (${url})`);
+    revealWindow();
+  });
+
+  win.webContents.on('render-process-gone', (_ev, details) => {
+    appendStartupLog(`RENDER_PROCESS_GONE: ${details.reason} (exitCode=${details.exitCode})`);
   });
 
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -72,9 +143,11 @@ function createWindow(): BrowserWindow {
 
   const devUrl = process.env.HEXWRIGHT_RENDERER_URL;
   if (devUrl) {
+    appendStartupLog(`Loading dev URL: ${devUrl}`);
     void win.loadURL(devUrl);
   } else {
     const rendererIndex = path.join(__dirname, 'renderer', 'index.html');
+    appendStartupLog(`Loading bundled renderer: ${rendererIndex}`);
     void win.loadFile(rendererIndex);
   }
 
