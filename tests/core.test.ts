@@ -1,0 +1,620 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { HexwrightBackend } from '@hexwright/core';
+
+const tmpDirs: string[] = [];
+
+function createRegressionFixture(): { repoDir: string; dbPath: string } {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hexwright-fixture-'));
+  tmpDirs.push(root);
+  const repoDir = path.join(root, 'repo');
+  fs.mkdirSync(path.join(repoDir, 'src'), { recursive: true });
+
+  // Bug 1 in src/pricing.ts: discount is ADDED instead of SUBTRACTED
+  fs.writeFileSync(
+    path.join(repoDir, 'src', 'pricing.mjs'),
+    [
+      'export function applyDiscount(subtotal, discountPercent) {',
+      '  // BUG: adds discount instead of subtracting',
+      '  return subtotal + subtotal * (discountPercent / 100);',
+      '}',
+      ''
+    ].join('\n'),
+    'utf8'
+  );
+
+  // Bug 2 in src/invoice.mjs: rounds with Math.floor instead of Math.round, PLUS an unrelated user edit!
+  fs.writeFileSync(
+    path.join(repoDir, 'src', 'invoice.mjs'),
+    [
+      'import { applyDiscount } from "./pricing.mjs";',
+      '',
+      '// UNRELATED USER EDIT: keep this custom header note intact',
+      'export const INVOICE_CURRENCY = "USD-CUSTOM";',
+      '',
+      'export function computeTotalCents(subtotalCents, discountPercent) {',
+      '  const discounted = applyDiscount(subtotalCents, discountPercent);',
+      '  // BUG: truncates instead of rounding',
+      '  return Math.floor(discounted);',
+      '}',
+      ''
+    ].join('\n'),
+    'utf8'
+  );
+
+  // Real Node test script asserting both fixes
+  fs.writeFileSync(
+    path.join(repoDir, 'test.mjs'),
+    [
+      'import assert from "node:assert/strict";',
+      'import { computeTotalCents, INVOICE_CURRENCY } from "./src/invoice.mjs";',
+      '',
+      'assert.equal(INVOICE_CURRENCY, "USD-CUSTOM");',
+      'assert.equal(computeTotalCents(1000, 15), 850, "15% discount on 1000 should be 850");',
+      'assert.equal(computeTotalCents(1005, 10), 905, "10% discount on 1005 should round to 905");',
+      'console.log("ALL_FIXTURE_TESTS_PASSED");',
+      ''
+    ].join('\n'),
+    'utf8'
+  );
+
+  return { repoDir, dbPath: path.join(root, 'hexwright.db') };
+}
+
+describe('Core Malvek agent loop, two-file regression, selective undo, conflicts, and WAL recovery', () => {
+  let mockServer: http.Server;
+  let mockOrigin = '';
+  let scenario: 'ask' | 'build-two-file' | 'duplicate-tool' | 'text-only' | 'slow-stream' = 'ask';
+  let buildTurn = 0;
+
+  beforeAll(async () => {
+    mockServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const body = raw ? (JSON.parse(raw) as { messages?: Array<{ role: string; content: string }> }) : {};
+
+      if (scenario === 'ask') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  role: 'assistant',
+                  content:
+                    'The bug is in src/pricing.mjs:1-4 where discount is added instead of subtracted, and in src/invoice.mjs:6-10 where Math.floor truncates.'
+                }
+              }
+            ],
+            usage: { prompt_tokens: 40, completion_tokens: 25, total_tokens: 65 }
+          })
+        );
+        return;
+      }
+
+      if (scenario === 'build-two-file') {
+        buildTurn++;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (buildTurn === 1) {
+          res.end(
+            JSON.stringify({
+              choices: [
+                {
+                  finish_reason: 'tool_calls',
+                  message: {
+                    role: 'assistant',
+                    content: 'Proposing two-file fix for pricing and invoice rounding.',
+                    tool_calls: [
+                      {
+                        id: 'tc_patch_1',
+                        type: 'function',
+                        function: {
+                          name: 'propose_patch',
+                          arguments: JSON.stringify({
+                            summary: 'Fix discount subtraction in pricing.mjs and rounding in invoice.mjs',
+                            edits: [
+                              {
+                                path: 'src/pricing.mjs',
+                                content: [
+                                  'export function applyDiscount(subtotal, discountPercent) {',
+                                  '  return subtotal - subtotal * (discountPercent / 100);',
+                                  '}',
+                                  ''
+                                ].join('\n')
+                              },
+                              {
+                                path: 'src/invoice.mjs',
+                                content: [
+                                  'import { applyDiscount } from "./pricing.mjs";',
+                                  '',
+                                  '// UNRELATED USER EDIT: keep this custom header note intact',
+                                  'export const INVOICE_CURRENCY = "USD-CUSTOM";',
+                                  '',
+                                  'export function computeTotalCents(subtotalCents, discountPercent) {',
+                                  '  const discounted = applyDiscount(subtotalCents, discountPercent);',
+                                  '  return Math.round(discounted);',
+                                  '}',
+                                  ''
+                                ].join('\n')
+                              }
+                            ]
+                          })
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
+            })
+          );
+          return;
+        }
+        if (buildTurn === 2) {
+          res.end(
+            JSON.stringify({
+              choices: [
+                {
+                  finish_reason: 'tool_calls',
+                  message: {
+                    role: 'assistant',
+                    content: 'Running workspace test task to verify fix.',
+                    tool_calls: [
+                      {
+                        id: 'tc_task_1',
+                        type: 'function',
+                        function: {
+                          name: 'run_task',
+                          arguments: JSON.stringify({ task_name: 'test' })
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
+            })
+          );
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  role: 'assistant',
+                  content: 'Both regressions fixed and verified with exit code 0.'
+                }
+              }
+            ]
+          })
+        );
+        return;
+      }
+
+      if (scenario === 'duplicate-tool') {
+        const hasToolMsg = (body.messages ?? []).some((m) => m.role === 'tool');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (!hasToolMsg) {
+          res.end(
+            JSON.stringify({
+              choices: [
+                {
+                  finish_reason: 'tool_calls',
+                  message: {
+                    role: 'assistant',
+                    content: '',
+                    tool_calls: [
+                      { id: 'dup_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"src/pricing.mjs"}' } },
+                      { id: 'dup_2', type: 'function', function: { name: 'read_file', arguments: '{"path":"src/pricing.mjs"}' } }
+                    ]
+                  }
+                }
+              ]
+            })
+          );
+        } else {
+          res.end(
+            JSON.stringify({
+              choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'Done reading.' } }]
+            })
+          );
+        }
+        return;
+      }
+
+      if (scenario === 'text-only') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  role: 'assistant',
+                  content:
+                    'Here is the proposed patch:\n```hexwright-file path="src/pricing.mjs"\nexport function applyDiscount(subtotal, discountPercent) {\n  return subtotal - subtotal * (discountPercent / 100);\n}\n```'
+                }
+              }
+            ]
+          })
+        );
+        return;
+      }
+
+      if (scenario === 'slow-stream') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Starting long reply... ' } }] })}\n\n`);
+        const timer = setTimeout(() => {
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'never reached' } }] })}\n\n`);
+          res.write('data: [DONE]\n\n');
+          res.end();
+        }, 10_000);
+        req.on('close', () => clearTimeout(timer));
+      }
+    });
+
+    await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const addr = mockServer.address();
+    if (typeof addr === 'object' && addr) mockOrigin = `http://127.0.0.1:${addr.port}`;
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+  });
+
+  afterEach(() => {
+    while (tmpDirs.length > 0) {
+      fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  it('runs the full defining journey: seeded 2-file failure -> Ask citations -> Build fix -> test passes -> selective undo preserves unrelated user edit', async () => {
+    const { repoDir, dbPath } = createRegressionFixture();
+    const backend = new HexwrightBackend({ dbPath, forceSessionOnlyVault: true });
+
+    try {
+      const { workspace } = await backend.openWorkspace(repoDir);
+      const profile = backend.saveProvider({
+        displayName: 'Mock OpenAI',
+        protocol: 'local-server',
+        baseUrl: `${mockOrigin}/v1`,
+        modelId: 'mock-coder',
+        headers: [],
+        capabilities: { streaming: false, toolCalls: true, modelListing: false, contextSize: 16384, usageReporting: true }
+      });
+
+      backend.storage.updateWorkspaceSettings(workspace.id, {
+        providerProfileId: profile.id,
+        modelId: 'mock-coder',
+        approvalMode: 'workspace-automation',
+        autoApproveEdits: true,
+        allowedTasks: [
+          {
+            id: 't_test',
+            name: 'test',
+            command: process.execPath,
+            args: ['test.mjs'],
+            cwd: '.',
+            allowNetwork: false,
+            autoApprove: true
+          }
+        ]
+      });
+
+      // 1. Confirm seeded test fails BEFORE Malvek runs
+      const initialTest = await backend.runTask({ workspaceId: workspace.id, taskId: 't_test' });
+      expect(initialTest.exitCode).not.toBe(0);
+      expect(initialTest.status).toBe('failed');
+
+      // 2. Ask mode cites exact file paths and line ranges
+      scenario = 'ask';
+      const askRes = await backend.startRun({
+        workspaceId: workspace.id,
+        mode: 'ask',
+        prompt: 'Why is computeTotalCents failing?',
+        providerProfileId: profile.id,
+        modelId: 'mock-coder',
+        referencedFiles: ['src/pricing.mjs', 'src/invoice.mjs'],
+        pinnedFiles: [],
+        excludedFiles: [],
+        openBuffers: [],
+        confirmedHostedSwitch: false
+      });
+      expect(askRes.run.status).toBe('completed');
+      const msgs = backend.storage.listMessages(askRes.sessionId);
+      const assistantMsg = msgs.find((m) => m.role === 'assistant');
+      expect(assistantMsg?.citations.some((c) => c.relativePath === 'src/pricing.mjs' && c.startLine === 1)).toBe(true);
+
+      // 3. Build mode fixes both files AND executes the actual test (exit 0)
+      scenario = 'build-two-file';
+      buildTurn = 0;
+      const buildRes = await backend.startRun({
+        workspaceId: workspace.id,
+        sessionId: askRes.sessionId,
+        mode: 'build',
+        prompt: 'Fix the pricing discount and rounding bugs and run the tests.',
+        providerProfileId: profile.id,
+        modelId: 'mock-coder',
+        referencedFiles: ['src/pricing.mjs', 'src/invoice.mjs'],
+        pinnedFiles: [],
+        excludedFiles: [],
+        openBuffers: [],
+        confirmedHostedSwitch: false
+      });
+
+      expect(buildRes.run.status).toBe('completed');
+      expect(buildRes.proposals).toHaveLength(1);
+      expect(buildRes.proposals[0]?.status).toBe('applied');
+      expect(buildRes.tasks).toHaveLength(1);
+      expect(buildRes.tasks[0]?.exitCode).toBe(0);
+      expect(buildRes.tasks[0]?.stdout).toContain('ALL_FIXTURE_TESTS_PASSED');
+
+      // 4. Developer makes ANOTHER unrelated edit to src/invoice.mjs AFTER Malvek's fix!
+      const invoicePath = path.join(repoDir, 'src', 'invoice.mjs');
+      const afterAgent = fs.readFileSync(invoicePath, 'utf8');
+      const withLaterHumanEdit = afterAgent.replace('USD-CUSTOM', 'EUR-HUMAN-EDIT');
+      fs.writeFileSync(invoicePath, withLaterHumanEdit, 'utf8');
+
+      // 5. Undo ONLY Malvek's patch -> Malvek's fix is reverted, while the developer's later unrelated edit SURVIVES!
+      const undoRes = await backend.undoPatch({
+        proposalId: buildRes.proposals[0]!.id,
+        openBuffers: []
+      });
+      expect(undoRes.applied).toBe(true);
+      expect(undoRes.conflicts).toHaveLength(0);
+
+      const invoiceAfterUndo = fs.readFileSync(invoicePath, 'utf8');
+      expect(invoiceAfterUndo).toContain('Math.floor(discounted)'); // Malvek's fix reverted
+      expect(invoiceAfterUndo).toContain('EUR-HUMAN-EDIT'); // Unrelated human edit SURVIVED!
+
+      const afterUndoTest = await backend.runTask({ workspaceId: workspace.id, taskId: 't_test' });
+      expect(afterUndoTest.exitCode).not.toBe(0);
+    } finally {
+      await backend.shutdown();
+    }
+  });
+
+  it('detects concurrent overlapping user edits before applying a patch and recovers cleanly from WAL mid-apply failure', async () => {
+    const { repoDir, dbPath } = createRegressionFixture();
+    const backend = new HexwrightBackend({ dbPath, forceSessionOnlyVault: true });
+
+    try {
+      const { workspace } = await backend.openWorkspace(repoDir);
+      const originalPricing = fs.readFileSync(path.join(repoDir, 'src', 'pricing.mjs'), 'utf8');
+      const originalInvoice = fs.readFileSync(path.join(repoDir, 'src', 'invoice.mjs'), 'utf8');
+
+      const sess = backend.storage.createSession({
+        workspaceId: workspace.id,
+        title: 'Conflict Session',
+        providerProfileId: 'prov_test',
+        modelId: 'mock',
+        localOnly: true
+      });
+      backend.storage.saveRun({
+        id: 'run_conflict_test',
+        sessionId: sess.id,
+        workspaceId: workspace.id,
+        mode: 'build',
+        status: 'applying',
+        providerProfileId: 'prov_test',
+        providerName: 'Mock',
+        modelId: 'mock',
+        isLocal: true,
+        approvalMode: 'review-before-apply',
+        prompt: 'Concurrent edit test',
+        assistantOutput: '',
+        usage: null,
+        error: null,
+        interruptedReason: null,
+        startedAt: new Date().toISOString(),
+        finishedAt: null
+      });
+
+      // Create proposal bound to original version 1
+      const proposal = await backend.patchEngine.createProposal({
+        runId: 'run_conflict_test',
+        workspaceId: workspace.id,
+        workspaceRoot: repoDir,
+        summary: 'Concurrent edit test',
+        source: 'tool_call',
+        edits: [
+          {
+            relativePath: 'src/pricing.mjs',
+            content: 'export function applyDiscount(subtotal, discountPercent) {\n  return subtotal - subtotal * (discountPercent / 100);\n}\n'
+          },
+          {
+            relativePath: 'src/invoice.mjs',
+            content: originalInvoice.replace('Math.floor(discounted)', 'Math.round(discounted)')
+          }
+        ],
+        openBuffers: [{ relativePath: 'src/pricing.mjs', content: originalPricing, version: 1, isDirty: false }]
+      });
+
+      // User edits the SAME line in src/pricing.mjs while Malvek is working
+      const userModified = originalPricing.replace('subtotal + subtotal', 'subtotal * 0.5 + subtotal');
+      const conflictRes = await backend.applyPatch({
+        proposalId: proposal.id,
+        openBuffers: [{ relativePath: 'src/pricing.mjs', content: userModified, version: 2, isDirty: true }]
+      });
+      expect(conflictRes.conflicts).toHaveLength(1);
+      expect(conflictRes.proposal.status).toBe('conflict');
+      // Nothing written to disk on conflict!
+      expect(fs.readFileSync(path.join(repoDir, 'src', 'invoice.mjs'), 'utf8')).toBe(originalInvoice);
+
+      // Now test WAL rollback when simulated crash occurs after writing file #0
+      await expect(
+        backend.patchEngine.applyProposal({
+          proposalId: proposal.id,
+          workspaceRoot: repoDir,
+          openBuffers: [],
+          forceApplyOnConflict: true,
+          failAfterFileIndexForTest: 1
+        })
+      ).rejects.toMatchObject({ code: 'STORAGE_ERROR' });
+
+      // File #0 (src/pricing.mjs) must be rolled back to its original content!
+      expect(fs.readFileSync(path.join(repoDir, 'src', 'pricing.mjs'), 'utf8')).toBe(originalPricing);
+    } finally {
+      await backend.shutdown();
+    }
+  });
+
+  it('enforces read-only denial, deduplicates duplicate tool calls, supports text-only patch proposals, and cancels streaming runs', async () => {
+    const { repoDir, dbPath } = createRegressionFixture();
+    const backend = new HexwrightBackend({ dbPath, forceSessionOnlyVault: true });
+
+    try {
+      const { workspace } = await backend.openWorkspace(repoDir);
+      const profile = backend.saveProvider({
+        displayName: 'Mock Local',
+        protocol: 'local-server',
+        baseUrl: `${mockOrigin}/v1`,
+        modelId: 'mock-coder',
+        headers: [],
+        capabilities: { streaming: false, toolCalls: true, modelListing: false, contextSize: 16384, usageReporting: false }
+      });
+
+      // 1. Read-only mode denies propose_patch
+      backend.storage.updateWorkspaceSettings(workspace.id, { approvalMode: 'read-only' });
+      scenario = 'build-two-file';
+      buildTurn = 0;
+      const deniedRes = await backend.startRun({
+        workspaceId: workspace.id,
+        mode: 'build',
+        prompt: 'Fix pricing',
+        providerProfileId: profile.id,
+        modelId: 'mock-coder',
+        referencedFiles: [],
+        pinnedFiles: [],
+        excludedFiles: [],
+        openBuffers: [],
+        confirmedHostedSwitch: false
+      });
+      const deniedCalls = backend.storage.listToolCallsForRun(deniedRes.run.id);
+      expect(deniedCalls.some((c) => c.toolName === 'propose_patch' && c.status === 'denied')).toBe(true);
+
+      // 2. Duplicate tool calls deduplicated
+      scenario = 'duplicate-tool';
+      const dupRes = await backend.startRun({
+        workspaceId: workspace.id,
+        mode: 'build',
+        prompt: 'Inspect pricing',
+        providerProfileId: profile.id,
+        modelId: 'mock-coder',
+        referencedFiles: [],
+        pinnedFiles: [],
+        excludedFiles: [],
+        openBuffers: [],
+        confirmedHostedSwitch: false
+      });
+      const dupLogs = backend.storage.listToolCallsForRun(dupRes.run.id);
+      expect(dupLogs.some((c) => c.status === 'deduplicated')).toBe(true);
+
+      // 3. Text-only model creates reviewable patch proposal
+      const textOnlyProfile = backend.saveProvider({
+        displayName: 'Text-Only Local',
+        protocol: 'local-server',
+        baseUrl: `${mockOrigin}/v1`,
+        modelId: 'text-only-7b',
+        headers: [],
+        capabilities: { streaming: false, toolCalls: false, modelListing: false, contextSize: 8192, usageReporting: false }
+      });
+      backend.storage.updateWorkspaceSettings(workspace.id, { approvalMode: 'review-before-apply' });
+      scenario = 'text-only';
+      const textRes = await backend.startRun({
+        workspaceId: workspace.id,
+        mode: 'build',
+        prompt: 'Fix pricing',
+        providerProfileId: textOnlyProfile.id,
+        modelId: 'text-only-7b',
+        referencedFiles: ['src/pricing.mjs'],
+        pinnedFiles: [],
+        excludedFiles: [],
+        openBuffers: [],
+        confirmedHostedSwitch: false
+      });
+      expect(textRes.proposals).toHaveLength(1);
+      expect(textRes.proposals[0]?.source).toBe('text_patch');
+      expect(textRes.run.status).toBe('awaiting_approval');
+
+      // 4. Local-to-hosted switch preview & confirmation guard
+      const hostedProfile = backend.saveProvider({
+        displayName: 'Hosted Cloud',
+        protocol: 'openai-compatible',
+        baseUrl: 'https://api.openai.com/v1',
+        modelId: 'gpt-4.1',
+        headers: [],
+        isLocal: false
+      });
+      const preview = await backend.previewContext({
+        workspaceId: workspace.id,
+        sessionId: textRes.sessionId,
+        providerProfileId: hostedProfile.id,
+        modelId: 'gpt-4.1',
+        prompt: 'Continue on hosted',
+        referencedFiles: ['src/pricing.mjs'],
+        pinnedFiles: [],
+        excludedFiles: [],
+        openBuffers: []
+      });
+      expect(preview.switchingFromLocalToHosted).toBe(true);
+      expect(preview.conversationTurnsIncluded).toBeGreaterThan(0);
+
+      await expect(
+        backend.startRun({
+          workspaceId: workspace.id,
+          sessionId: textRes.sessionId,
+          mode: 'ask',
+          prompt: 'Send without confirm',
+          providerProfileId: hostedProfile.id,
+          modelId: 'gpt-4.1',
+          referencedFiles: [],
+          pinnedFiles: [],
+          excludedFiles: [],
+          openBuffers: [],
+          confirmedHostedSwitch: false
+        })
+      ).rejects.toMatchObject({ code: 'OFFLINE_BLOCKED' });
+
+      // 5. Stop cancels active streaming inference cleanly
+      const streamProfile = backend.saveProvider({
+        displayName: 'Slow Stream',
+        protocol: 'local-server',
+        baseUrl: `${mockOrigin}/v1`,
+        modelId: 'slow',
+        headers: [],
+        capabilities: { streaming: true, toolCalls: false, modelListing: false, contextSize: 8192, usageReporting: false }
+      });
+      scenario = 'slow-stream';
+      let activeRunId = '';
+      const unsub = backend.onEvent((ev) => {
+        if (ev.type === 'run_delta' && !activeRunId) {
+          activeRunId = ev.runId;
+          backend.stopRun(ev.runId);
+        }
+      });
+      const cancelledRes = await backend.startRun({
+        workspaceId: workspace.id,
+        mode: 'ask',
+        prompt: 'Stream slowly',
+        providerProfileId: streamProfile.id,
+        modelId: 'slow',
+        referencedFiles: [],
+        pinnedFiles: [],
+        excludedFiles: [],
+        openBuffers: [],
+        confirmedHostedSwitch: false
+      });
+      unsub();
+      expect(cancelledRes.run.status).toBe('cancelled');
+      expect(cancelledRes.run.assistantOutput).toContain('Starting long reply');
+    } finally {
+      await backend.shutdown();
+    }
+  });
+});

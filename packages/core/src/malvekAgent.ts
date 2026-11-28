@@ -127,8 +127,9 @@ Mode: PLAN (read-only planning).
 Mode: BUILD (text-only patch proposal mode — native tool calling is unavailable for this model).
 - Propose reviewable file edits by outputting one or more fenced blocks in this exact format:
 \`\`\`hexwright-file path="relative/path/to/file.ts"
-<complete updated file content>
+<complete updated raw source code WITHOUT line numbers>
 \`\`\`
+- IMPORTANT: Context excerpts include line numbers like "1: " for reference only. NEVER include line number prefixes inside the \`hexwright-file\` block! Write clean valid source code only.
 - Alternatively, you may output a standard \`\`\`diff block with --- a/path and +++ b/path headers.
 - Never claim a test passed unless the user or runner actually ran it and reported exit code 0.`;
   }
@@ -628,6 +629,8 @@ export class MalvekAgent {
             workspaceRoot: ctx.workspace.rootPath,
             openBuffers: ctx.request.openBuffers
           });
+          const pIdx = ctx.proposals.findIndex((p) => p.id === applied.proposal.id);
+          if (pIdx >= 0) ctx.proposals[pIdx] = applied.proposal;
           this.emitEvent({ type: 'patch_updated', proposal: applied.proposal });
           if (applied.conflicts.length > 0) {
             saveLog('pending', `Conflict detected on ${applied.conflicts.map((c) => c.relativePath).join(', ')}`);

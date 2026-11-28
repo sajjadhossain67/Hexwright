@@ -611,6 +611,11 @@ export const App: React.FC = () => {
   }, [openWorkspaceByPath]);
 
   const handleUpdatePreferences = useCallback(async (patch: Partial<AppPreferences>) => {
+    setPreferences((prev) => ({
+      ...prev,
+      ...patch,
+      branding: patch.branding ? { ...prev.branding, ...patch.branding } : prev.branding
+    }));
     const updated = await ipc.updatePreferences(patch);
     setPreferences(updated);
   }, []);

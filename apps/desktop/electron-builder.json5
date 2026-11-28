@@ -1,6 +1,7 @@
 {
   appId: 'dev.hexwright.ide',
   productName: 'Hexwright',
+  electronVersion: '35.7.5',
   copyright: 'Copyright © 2026 Hexwright Contributors',
   directories: {
     output: '../../release'

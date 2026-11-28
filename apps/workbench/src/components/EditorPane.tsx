@@ -201,7 +201,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       ed.dispose();
       editorRef.current = null;
     };
-  }, [Boolean(reviewingProposal), Boolean(conflictReview), Boolean(gitDiffPreview)]);
+  }, [Boolean(activeBuffer), Boolean(reviewingProposal), Boolean(conflictReview), Boolean(gitDiffPreview)]);
 
   const activePathRef = useRef<string | null>(activePath);
   activePathRef.current = activePath;
