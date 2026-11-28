@@ -1,0 +1,1050 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Command,
+  FolderOpen,
+  Moon,
+  PanelRight,
+  Settings,
+  Sparkles,
+  Sun,
+  WifiOff
+} from 'lucide-react';
+import {
+  AgentMode,
+  AppPreferences,
+  AppPreferencesSchema,
+  ContextPreview,
+  DiagnosticItem,
+  EditorBuffer,
+  EditorSelection,
+  FileNode,
+  GitRepoState,
+  LocalRuntimeStatus,
+  MessageRecord,
+  PatchProposal,
+  ProjectSearchMatch,
+  ProviderProfile,
+  RunRecord,
+  SessionRecord,
+  TaskExecutionResult,
+  ToolCallLog,
+  WorkbenchEvent,
+  WorkspaceSettings
+} from '@hexwright/contracts';
+import { ipc } from './lib/ipc';
+import { ExplorerPanel } from './components/ExplorerPanel';
+import { ActiveConflictReview, EditorPane } from './components/EditorPane';
+import { TerminalPanel } from './components/TerminalPanel';
+import { MalvekPanel } from './components/MalvekPanel';
+import { SettingsModal } from './components/SettingsModal';
+import { CommandPalette, PaletteAction } from './components/CommandPalette';
+
+export const App: React.FC = () => {
+  const [preferences, setPreferences] = useState<AppPreferences>(() => AppPreferencesSchema.parse({}));
+  const [vaultBackend, setVaultBackend] = useState('electron-safe-storage');
+  const [isolationNote, setIsolationNote] = useState('');
+  const [workspace, setWorkspace] = useState<WorkspaceSettings | null>(null);
+  const [tree, setTree] = useState<FileNode[]>([]);
+  const [buffers, setBuffers] = useState<EditorBuffer[]>([]);
+  const [activePath, setActivePath] = useState<string | null>(null);
+  const [splitPath, setSplitPath] = useState<string | null>(null);
+  const [selection, setSelection] = useState<EditorSelection | null>(null);
+  const [diagnostics, setDiagnostics] = useState<DiagnosticItem[]>([]);
+  const [searchResults, setSearchResults] = useState<ProjectSearchMatch[]>([]);
+  const [gitState, setGitState] = useState<GitRepoState | null>(null);
+  const [gitDiffPreview, setGitDiffPreview] = useState<{ title: string; diff: string } | null>(null);
+  const [jumpTarget, setJumpTarget] = useState<{ relativePath: string; line: number; column?: number; nonce: number } | null>(null);
+
+  const [profiles, setProfiles] = useState<ProviderProfile[]>([]);
+  const [selectedProfileId, setSelectedProfileId] = useState<string | null>(null);
+  const [selectedModelId, setSelectedModelId] = useState<string>('');
+  const [localRuntimeStatus, setLocalRuntimeStatus] = useState<LocalRuntimeStatus | null>(null);
+
+  const [agentOpen, setAgentOpen] = useState(true);
+  const [agentMode, setAgentMode] = useState<AgentMode>('ask');
+  const [sessions, setSessions] = useState<SessionRecord[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<MessageRecord[]>([]);
+  const [runs, setRuns] = useState<RunRecord[]>([]);
+  const [toolCallsByRun, setToolCallsByRun] = useState<Record<string, ToolCallLog[]>>({});
+  const [proposals, setProposals] = useState<PatchProposal[]>([]);
+  const [activeRun, setActiveRun] = useState<RunRecord | null>(null);
+  const [streamingText, setStreamingText] = useState('');
+  const [prompt, setPrompt] = useState('');
+  const [pinnedFiles, setPinnedFiles] = useState<string[]>([]);
+  const [excludedFiles, setExcludedFiles] = useState<string[]>([]);
+  const [contextPreview, setContextPreview] = useState<ContextPreview | null>(null);
+  const [reviewingProposal, setReviewingProposal] = useState<PatchProposal | null>(null);
+  const [conflictReview, setConflictReview] = useState<ActiveConflictReview | null>(null);
+  const [taskRuns, setTaskRuns] = useState<TaskExecutionResult[]>([]);
+  const [recoveryInterruptedRuns, setRecoveryInterruptedRuns] = useState<RunRecord[]>([]);
+
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<'models' | 'local' | 'workspace' | 'appearance'>('models');
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [vimStatus, setVimStatus] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const terminalEventStreamRef = useRef<((terminalId: string, data: string) => void) | null>(null);
+  const buffersRef = useRef<EditorBuffer[]>(buffers);
+  buffersRef.current = buffers;
+  const workspaceRef = useRef<WorkspaceSettings | null>(workspace);
+  workspaceRef.current = workspace;
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 4500);
+  }, []);
+
+  // Apply Liquid Glass theme & high-contrast attribute to document root
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', preferences.theme);
+    document.documentElement.setAttribute('data-high-contrast', String(preferences.highContrast));
+    document.title = preferences.branding.ideName;
+  }, [preferences.theme, preferences.highContrast, preferences.branding.ideName]);
+
+  const refreshProviders = useCallback(async () => {
+    const res = await ipc.listProviders();
+    setProfiles(res.profiles);
+    setSelectedProfileId((cur) => {
+      if (cur && res.profiles.some((p) => p.id === cur)) return cur;
+      const first = res.profiles[0];
+      if (first) {
+        setSelectedModelId(first.modelId);
+        return first.id;
+      }
+      return null;
+    });
+  }, []);
+
+  const refreshWorkspaceData = useCallback(async (ws: WorkspaceSettings) => {
+    const [nextTree, nextGit, nextSessions, nextTasks] = await Promise.all([
+      ipc.listTree(ws.id),
+      ipc.gitStatus(ws.id),
+      ipc.listSessions(ws.id),
+      ipc.listTasks(ws.id)
+    ]);
+    setTree(nextTree);
+    setGitState(nextGit);
+    setSessions(nextSessions);
+    setTaskRuns(nextTasks);
+  }, []);
+
+  const loadSession = useCallback(async (sessionId: string) => {
+    const bundle = await ipc.getSession(sessionId);
+    setActiveSessionId(bundle.session.id);
+    setMessages(bundle.messages);
+    setRuns(bundle.runs);
+    setToolCallsByRun(bundle.toolCallsByRun);
+    setProposals(bundle.proposals);
+  }, []);
+
+  const openWorkspaceByPath = useCallback(
+    async (rootPath: string) => {
+      const { workspace: ws, recoveredCheckpoints } = await ipc.openWorkspace(rootPath);
+      setWorkspace(ws);
+      setBuffers([]);
+      setActivePath(null);
+      setSplitPath(null);
+      setSelection(null);
+      setReviewingProposal(null);
+      setConflictReview(null);
+      setGitDiffPreview(null);
+      setActiveSessionId(null);
+      setMessages([]);
+      setRuns([]);
+      setProposals([]);
+
+      if (ws.providerProfileId) {
+        setSelectedProfileId(ws.providerProfileId);
+        if (ws.modelId) setSelectedModelId(ws.modelId);
+      }
+      await refreshWorkspaceData(ws);
+      const list = await ipc.listSessions(ws.id);
+      if (list[0]) {
+        await loadSession(list[0].id);
+      }
+      if (recoveredCheckpoints > 0) {
+        showToast(`Recovered ${recoveredCheckpoints} interrupted patch checkpoint(s) cleanly.`);
+      }
+    },
+    [refreshWorkspaceData, loadSession, showToast]
+  );
+
+  // Initial bootstrap
+  useEffect(() => {
+    let mounted = true;
+    const init = async () => {
+      try {
+        const [boot, rec, localStatus] = await Promise.all([
+          ipc.getPreferences(),
+          ipc.getRecoveryState(),
+          ipc.getLocalRuntimeStatus()
+        ]);
+        if (!mounted) return;
+        setPreferences(boot.preferences);
+        setVaultBackend(boot.vaultBackend);
+        setIsolationNote(boot.isolationInfo.note);
+        setRecoveryInterruptedRuns(rec.interruptedRuns);
+        setLocalRuntimeStatus(localStatus);
+        await refreshProviders();
+
+        const recent = await ipc.listWorkspaces();
+        if (recent[0]) {
+          await openWorkspaceByPath(recent[0].rootPath);
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+      }
+    };
+    void init();
+    return () => {
+      mounted = false;
+    };
+  }, [refreshProviders, openWorkspaceByPath, showToast]);
+
+  // Subscribe to real-time backend IPC event stream
+  useEffect(() => {
+    return ipc.onEvent((event: WorkbenchEvent) => {
+      if (event.type === 'terminal_data') {
+        terminalEventStreamRef.current?.(event.terminalId, event.data);
+      } else if (event.type === 'run_delta') {
+        setStreamingText((prev) => prev + event.delta);
+      } else if (event.type === 'run_state') {
+        setActiveRun(event.run);
+        setRuns((prev) => [event.run, ...prev.filter((r) => r.id !== event.run.id)]);
+      } else if (event.type === 'run_tool_call') {
+        setToolCallsByRun((prev) => ({
+          ...prev,
+          [event.runId]: [...(prev[event.runId] ?? []).filter((t) => t.id !== event.toolCall.id), event.toolCall]
+        }));
+      } else if (event.type === 'patch_proposed' || event.type === 'patch_updated') {
+        setProposals((prev) => [event.proposal, ...prev.filter((p) => p.id !== event.proposal.id)]);
+        setReviewingProposal((cur) => (cur?.id === event.proposal.id ? event.proposal : cur));
+      } else if (event.type === 'task_started' || event.type === 'task_finished') {
+        setTaskRuns((prev) => [event.task, ...prev.filter((t) => t.id !== event.task.id)]);
+      } else if (event.type === 'task_output') {
+        setTaskRuns((prev) =>
+          prev.map((t) =>
+            t.id === event.taskId
+              ? {
+                  ...t,
+                  stdout: event.stream === 'stdout' ? t.stdout + event.chunk : t.stdout,
+                  stderr: event.stream === 'stderr' ? t.stderr + event.chunk : t.stderr
+                }
+              : t
+          )
+        );
+      } else if (event.type === 'local_runtime_status') {
+        setLocalRuntimeStatus(event.status as unknown as LocalRuntimeStatus);
+      } else if (event.type === 'file_changed') {
+        const ws = workspaceRef.current;
+        if (!ws || event.workspaceId !== ws.id) return;
+        const openBuf = buffersRef.current.find((b) => b.relativePath === event.relativePath);
+        if (openBuf && event.event === 'change') {
+          void ipc.readFile(ws.id, event.relativePath).then((disk) => {
+            setBuffers((prev) =>
+              prev.map((b) => {
+                if (b.relativePath !== event.relativePath) return b;
+                if (disk.hash === b.diskHash) return b;
+                if (!b.isDirty) {
+                  return {
+                    ...b,
+                    content: disk.content,
+                    contentHash: disk.hash,
+                    diskHash: disk.hash,
+                    version: b.version + 1,
+                    externalChangeDetected: false,
+                    diskContentOnConflict: null
+                  };
+                }
+                return {
+                  ...b,
+                  externalChangeDetected: true,
+                  diskContentOnConflict: disk.content
+                };
+              })
+            );
+          }).catch(() => {});
+        }
+        void ipc.listTree(ws.id).then(setTree).catch(() => {});
+      }
+    });
+  }, []);
+
+  // Refresh outgoing Context Preview whenever workspace/provider/buffers/selection/prompt change
+  useEffect(() => {
+    if (!workspace) {
+      setContextPreview(null);
+      return;
+    }
+    const timer = setTimeout(() => {
+      void ipc
+        .previewContext({
+          workspaceId: workspace.id,
+          sessionId: activeSessionId ?? undefined,
+          providerProfileId: selectedProfileId,
+          modelId: selectedModelId || null,
+          prompt,
+          selection,
+          referencedFiles: [],
+          pinnedFiles,
+          excludedFiles,
+          openBuffers: buffers.map((b) => ({
+            relativePath: b.relativePath,
+            content: b.content,
+            version: b.version,
+            isDirty: b.isDirty
+          }))
+        })
+        .then(setContextPreview)
+        .catch(() => {});
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [workspace?.id, activeSessionId, selectedProfileId, selectedModelId, prompt, selection, pinnedFiles, excludedFiles, buffers]);
+
+  // Refresh TypeScript/JavaScript diagnostics for active file
+  useEffect(() => {
+    if (!workspace || !activePath) return;
+    const buf = buffers.find((b) => b.relativePath === activePath);
+    if (!buf) return;
+    const timer = setTimeout(() => {
+      void ipc
+        .getDiagnostics(workspace.id, activePath, buf.content)
+        .then((diags) => {
+          setDiagnostics((prev) => [...prev.filter((d) => d.relativePath !== activePath), ...diags]);
+        })
+        .catch(() => {});
+    }, 260);
+    return () => clearTimeout(timer);
+  }, [workspace?.id, activePath, buffers]);
+
+  // File operations
+  const openFile = useCallback(
+    async (relativePath: string, line?: number, column?: number) => {
+      if (!workspace) return;
+      const existing = buffersRef.current.find((b) => b.relativePath === relativePath);
+      if (!existing) {
+        const read = await ipc.readFile(workspace.id, relativePath);
+        const nextBuf: EditorBuffer = {
+          relativePath: read.relativePath,
+          content: read.content,
+          version: 1,
+          contentHash: read.hash,
+          diskHash: read.hash,
+          isDirty: false,
+          language: read.language,
+          externalChangeDetected: false,
+          diskContentOnConflict: null
+        };
+        setBuffers((prev) => [...prev, nextBuf]);
+      }
+      setReviewingProposal(null);
+      setGitDiffPreview(null);
+      setActivePath(relativePath);
+      if (line) {
+        setJumpTarget({ relativePath, line, column, nonce: Date.now() });
+      }
+    },
+    [workspace]
+  );
+
+  const handleChangeBuffer = useCallback((relativePath: string, nextContent: string) => {
+    setBuffers((prev) =>
+      prev.map((b) =>
+        b.relativePath === relativePath
+          ? { ...b, content: nextContent, version: b.version + 1, isDirty: true }
+          : b
+      )
+    );
+  }, []);
+
+  const handleSaveBuffer = useCallback(
+    async (relativePath: string, force = false) => {
+      if (!workspace) return;
+      const buf = buffersRef.current.find((b) => b.relativePath === relativePath);
+      if (!buf) return;
+      try {
+        const res = await ipc.writeFile({
+          workspaceId: workspace.id,
+          relativePath,
+          content: buf.content,
+          expectedDiskHash: buf.diskHash,
+          force
+        });
+        setBuffers((prev) =>
+          prev.map((b) =>
+            b.relativePath === relativePath
+              ? {
+                  ...b,
+                  isDirty: false,
+                  contentHash: res.hash,
+                  diskHash: res.hash,
+                  externalChangeDetected: false,
+                  diskContentOnConflict: null
+                }
+              : b
+          )
+        );
+        const nextGit = await ipc.gitStatus(workspace.id);
+        setGitState(nextGit);
+      } catch (err) {
+        const e = err as Error & { code?: string; details?: { diskContent?: string } };
+        if (e.code === 'FILE_CONFLICT') {
+          setBuffers((prev) =>
+            prev.map((b) =>
+              b.relativePath === relativePath
+                ? { ...b, externalChangeDetected: true, diskContentOnConflict: e.details?.diskContent ?? null }
+                : b
+            )
+          );
+          showToast(`External edit conflict on ${relativePath}. Review options in editor banner.`);
+        } else {
+          showToast(e.message);
+        }
+      }
+    },
+    [workspace, showToast]
+  );
+
+  const handleReloadFromDisk = useCallback(
+    async (relativePath: string) => {
+      if (!workspace) return;
+      const disk = await ipc.readFile(workspace.id, relativePath);
+      setBuffers((prev) =>
+        prev.map((b) =>
+          b.relativePath === relativePath
+            ? {
+                ...b,
+                content: disk.content,
+                contentHash: disk.hash,
+                diskHash: disk.hash,
+                isDirty: false,
+                version: b.version + 1,
+                externalChangeDetected: false,
+                diskContentOnConflict: null
+              }
+            : b
+        )
+      );
+    },
+    [workspace]
+  );
+
+  const handleGoToDefinition = useCallback(
+    async (relativePath: string, line: number, column: number) => {
+      if (!workspace) return;
+      const buf = buffersRef.current.find((b) => b.relativePath === relativePath);
+      const defs = await ipc.getDefinition(workspace.id, relativePath, line, column, buf?.content);
+      if (defs[0]) {
+        await openFile(defs[0].relativePath, defs[0].line, defs[0].column);
+      } else {
+        showToast('No workspace definition found at cursor.');
+      }
+    },
+    [workspace, openFile, showToast]
+  );
+
+  const syncBuffersFromDiskPaths = useCallback(
+    async (paths: string[]) => {
+      if (!workspace) return;
+      for (const rel of paths) {
+        try {
+          const disk = await ipc.readFile(workspace.id, rel);
+          setBuffers((prev) =>
+            prev.map((b) =>
+              b.relativePath === rel
+                ? {
+                    ...b,
+                    content: disk.content,
+                    contentHash: disk.hash,
+                    diskHash: disk.hash,
+                    isDirty: false,
+                    version: b.version + 1,
+                    externalChangeDetected: false
+                  }
+                : b
+            )
+          );
+        } catch {
+          // file may have been deleted by undo
+          setBuffers((prev) => prev.filter((b) => b.relativePath !== rel));
+        }
+      }
+      await refreshWorkspaceData(workspace);
+    },
+    [workspace, refreshWorkspaceData]
+  );
+
+  const handleApplyProposal = useCallback(
+    async (proposalId: string, acceptedHunkIds?: Record<string, string[]>) => {
+      const res = await ipc.applyPatch({
+        proposalId,
+        acceptedHunkIds,
+        openBuffers: buffersRef.current.map((b) => ({
+          relativePath: b.relativePath,
+          content: b.content,
+          version: b.version,
+          isDirty: b.isDirty
+        }))
+      });
+      if (res.conflicts.length > 0) {
+        setConflictReview({
+          proposalId,
+          mode: 'apply',
+          files: res.conflicts.map((c) => ({
+            relativePath: c.relativePath,
+            baseContent: c.originalContent,
+            currentContent: c.conflictCurrentContent ?? c.originalContent,
+            incomingContent: c.proposedContent,
+            resolvedContent: c.conflictCurrentContent ?? c.proposedContent
+          }))
+        });
+        showToast('Concurrent edit conflict detected. Resolve in 3-way review before applying.');
+        return;
+      }
+      await syncBuffersFromDiskPaths(res.appliedFiles.map((f) => f.relativePath));
+      showToast(`Applied patch to ${res.appliedFiles.length} file(s).`);
+    },
+    [syncBuffersFromDiskPaths, showToast]
+  );
+
+  const handleUndoProposal = useCallback(
+    async (proposalId: string) => {
+      const res = await ipc.undoPatch({
+        proposalId,
+        openBuffers: buffersRef.current.map((b) => ({
+          relativePath: b.relativePath,
+          content: b.content,
+          version: b.version,
+          isDirty: b.isDirty
+        }))
+      });
+      if (res.conflicts.length > 0) {
+        setConflictReview({
+          proposalId,
+          mode: 'undo',
+          files: res.conflicts.map((c) => ({
+            relativePath: c.relativePath,
+            baseContent: c.baseContent,
+            currentContent: c.currentContent,
+            incomingContent: c.baseContent,
+            resolvedContent: c.mergedContent
+          }))
+        });
+        showToast('Undo encountered overlapping human edits. Resolve in 3-way review.');
+        return;
+      }
+      await syncBuffersFromDiskPaths(res.restoredFiles);
+      showToast(`Undid agent edits across ${res.restoredFiles.length} file(s) while preserving your changes.`);
+    },
+    [syncBuffersFromDiskPaths, showToast]
+  );
+
+  const handleSendToMalvek = useCallback(
+    async (confirmedHostedSwitch = false) => {
+      if (!workspace || !selectedProfileId || !prompt.trim()) return;
+      const profile = profiles.find((p) => p.id === selectedProfileId);
+      const modelId = selectedModelId || profile?.modelId || '';
+      if (!modelId) return;
+
+      const userPrompt = prompt.trim();
+      setPrompt('');
+      setStreamingText('');
+      try {
+        const res = await ipc.startRun({
+          workspaceId: workspace.id,
+          sessionId: activeSessionId ?? undefined,
+          mode: agentMode,
+          prompt: userPrompt,
+          providerProfileId: selectedProfileId,
+          modelId,
+          selection,
+          referencedFiles: [],
+          pinnedFiles,
+          excludedFiles,
+          openBuffers: buffersRef.current.map((b) => ({
+            relativePath: b.relativePath,
+            content: b.content,
+            version: b.version,
+            isDirty: b.isDirty
+          })),
+          confirmedHostedSwitch
+        });
+        setActiveSessionId(res.sessionId);
+        await loadSession(res.sessionId);
+        const nextSessions = await ipc.listSessions(workspace.id);
+        setSessions(nextSessions);
+        if (res.proposals[0]) {
+          setReviewingProposal(res.proposals[0]);
+        }
+        await refreshWorkspaceData(workspace);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+      } finally {
+        setActiveRun(null);
+        setStreamingText('');
+      }
+    },
+    [
+      workspace,
+      selectedProfileId,
+      selectedModelId,
+      profiles,
+      prompt,
+      activeSessionId,
+      agentMode,
+      selection,
+      pinnedFiles,
+      excludedFiles,
+      loadSession,
+      refreshWorkspaceData,
+      showToast
+    ]
+  );
+
+  const handleOpenFolderDialog = useCallback(async () => {
+    const dir = await ipc.selectFolder();
+    if (dir) {
+      await openWorkspaceByPath(dir);
+    }
+  }, [openWorkspaceByPath]);
+
+  const handleUpdatePreferences = useCallback(async (patch: Partial<AppPreferences>) => {
+    const updated = await ipc.updatePreferences(patch);
+    setPreferences(updated);
+  }, []);
+
+  // Global keyboard shortcuts
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        if (activePath) {
+          e.preventDefault();
+          void handleSaveBuffer(activePath);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [activePath, handleSaveBuffer]);
+
+  const paletteActions: PaletteAction[] = useMemo(
+    () => [
+      { id: 'open-folder', category: 'Workspace', label: 'Open Folder...', run: () => void handleOpenFolderDialog() },
+      {
+        id: 'theme-toggle',
+        category: 'Appearance',
+        label: `Switch to ${preferences.theme === 'glass-dark' ? 'Liquid Glass Light' : 'Liquid Glass Dark'}`,
+        run: () =>
+          void handleUpdatePreferences({ theme: preferences.theme === 'glass-dark' ? 'glass-light' : 'glass-dark' })
+      },
+      {
+        id: 'vim-toggle',
+        category: 'Editor',
+        label: preferences.vimMode ? 'Disable Vim Keybindings' : 'Enable Vim Keybindings',
+        run: () => void handleUpdatePreferences({ vimMode: !preferences.vimMode })
+      },
+      {
+        id: 'contrast-toggle',
+        category: 'Accessibility',
+        label: preferences.highContrast ? 'Disable High Contrast' : 'Enable High Contrast',
+        run: () => void handleUpdatePreferences({ highContrast: !preferences.highContrast })
+      },
+      {
+        id: 'split-toggle',
+        category: 'Editor',
+        label: 'Toggle Split Editor',
+        run: () => setSplitPath((cur) => (cur ? null : buffers.find((b) => b.relativePath !== activePath)?.relativePath ?? activePath))
+      },
+      {
+        id: 'toggle-agent',
+        category: preferences.branding.agentName,
+        label: agentOpen ? `Collapse ${preferences.branding.agentName}` : `Show ${preferences.branding.agentName}`,
+        run: () => setAgentOpen((v) => !v)
+      },
+      {
+        id: 'settings-models',
+        category: 'Settings',
+        label: 'Configure Models & Providers',
+        run: () => {
+          setSettingsTab('models');
+          setSettingsOpen(true);
+        }
+      },
+      {
+        id: 'settings-local',
+        category: 'Settings',
+        label: 'Manage Local GGUF Runtime',
+        run: () => {
+          setSettingsTab('local');
+          setSettingsOpen(true);
+        }
+      }
+    ],
+    [preferences, agentOpen, buffers, activePath, handleOpenFolderDialog, handleUpdatePreferences]
+  );
+
+  const dirtySet = useMemo(() => new Set(buffers.filter((b) => b.isDirty).map((b) => b.relativePath)), [buffers]);
+  const activeProfile = profiles.find((p) => p.id === selectedProfileId) ?? null;
+
+  return (
+    <div className="hw-shell" data-testid="hexwright-workbench">
+      {/* Top Liquid Glass Titlebar */}
+      <header className="hw-titlebar">
+        <div className="hw-titlebar-group">
+          <div className="hw-brand">
+            <span className="hw-brand-mark" aria-hidden="true">
+              H
+            </span>
+            <span data-testid="brand-ide-name">{preferences.branding.ideName}</span>
+          </div>
+          <button type="button" className="hw-btn" onClick={() => void handleOpenFolderDialog()} data-testid="btn-open-folder">
+            <FolderOpen size={13} />
+            {workspace ? workspace.name : 'Open Folder'}
+          </button>
+          <button type="button" className="hw-btn" onClick={() => setPaletteOpen(true)} data-testid="btn-command-palette">
+            <Command size={12} /> Palette
+          </button>
+        </div>
+
+        <div className="hw-titlebar-group">
+          {preferences.offlineMode && (
+            <span className="hw-badge hw-badge-warn" data-testid="badge-offline-mode">
+              <WifiOff size={11} /> Offline Mode
+            </span>
+          )}
+          <button
+            type="button"
+            className="hw-btn"
+            onClick={() => {
+              setSettingsTab('models');
+              setSettingsOpen(true);
+            }}
+            data-testid="btn-model-picker"
+          >
+            <Sparkles size={12} style={{ color: 'var(--hw-accent-bright)' }} />
+            <span>{activeProfile ? `${activeProfile.displayName} · ${selectedModelId || activeProfile.modelId}` : 'Select Model'}</span>
+            {activeProfile && (
+              <span className={`hw-badge ${activeProfile.isLocal ? 'hw-badge-local' : 'hw-badge-hosted'}`}>
+                {activeProfile.isLocal ? 'Local' : 'Hosted'}
+              </span>
+            )}
+          </button>
+
+          {/* Liquid Glass Dark / Light Quick Toggle */}
+          <button
+            type="button"
+            className="hw-btn"
+            aria-label="Toggle Liquid Glass theme"
+            onClick={() =>
+              void handleUpdatePreferences({ theme: preferences.theme === 'glass-dark' ? 'glass-light' : 'glass-dark' })
+            }
+            data-testid="btn-toggle-theme"
+          >
+            {preferences.theme === 'glass-dark' ? <Sun size={13} /> : <Moon size={13} />}
+            <span>{preferences.theme === 'glass-dark' ? 'Glass Light' : 'Glass Dark'}</span>
+          </button>
+
+          <button
+            type="button"
+            className="hw-btn hw-btn-icon"
+            aria-label="Open settings"
+            onClick={() => {
+              setSettingsTab('models');
+              setSettingsOpen(true);
+            }}
+            data-testid="btn-open-settings"
+          >
+            <Settings size={14} />
+          </button>
+
+          <button
+            type="button"
+            className={`hw-btn hw-btn-icon ${agentOpen ? 'hw-btn-primary' : ''}`}
+            aria-label={`Toggle ${preferences.branding.agentName} panel`}
+            onClick={() => setAgentOpen((v) => !v)}
+            data-testid="btn-toggle-malvek"
+          >
+            <PanelRight size={14} />
+          </button>
+        </div>
+      </header>
+
+      {/* Main 3-Column Liquid Glass Workbench */}
+      <div className="hw-body">
+        <ExplorerPanel
+          workspaceName={workspace?.name ?? null}
+          tree={tree}
+          activeFile={activePath}
+          dirtyFiles={dirtySet}
+          gitState={gitState}
+          searchResults={searchResults}
+          onOpenFolder={() => void handleOpenFolderDialog()}
+          onSelectFile={(rel, line) => void openFile(rel, line)}
+          onRefreshTree={() => workspace && void refreshWorkspaceData(workspace)}
+          onCreateEntry={async (rel, isDir) => {
+            if (!workspace) return;
+            await ipc.createFile(workspace.id, rel, isDir, '');
+            await refreshWorkspaceData(workspace);
+            if (!isDir) await openFile(rel);
+          }}
+          onRenameEntry={async (oldPath, newPath) => {
+            if (!workspace) return;
+            await ipc.renamePath(workspace.id, oldPath, newPath);
+            setBuffers((prev) => prev.map((b) => (b.relativePath === oldPath ? { ...b, relativePath: newPath } : b)));
+            if (activePath === oldPath) setActivePath(newPath);
+            await refreshWorkspaceData(workspace);
+          }}
+          onDeleteEntry={async (rel) => {
+            if (!workspace) return;
+            await ipc.deletePath(workspace.id, rel);
+            setBuffers((prev) => prev.filter((b) => b.relativePath !== rel));
+            if (activePath === rel) setActivePath(null);
+            await refreshWorkspaceData(workspace);
+          }}
+          onSearch={async (query, caseSensitive) => {
+            if (!workspace) return;
+            const res = await ipc.searchProject(workspace.id, query, caseSensitive);
+            setSearchResults(res);
+          }}
+          onGitRefresh={() => workspace && void ipc.gitStatus(workspace.id).then(setGitState)}
+          onGitStage={async (paths) => {
+            if (!workspace) return;
+            setGitState(await ipc.gitStage(workspace.id, paths));
+          }}
+          onGitUnstage={async (paths) => {
+            if (!workspace) return;
+            setGitState(await ipc.gitUnstage(workspace.id, paths));
+          }}
+          onGitCommit={async (message) => {
+            if (!workspace) return;
+            const res = await ipc.gitCommit(workspace.id, message);
+            setGitState(res.state);
+            showToast(`Committed ${res.commitHash}`);
+          }}
+          onGitInspectDiff={async (rel, staged) => {
+            if (!workspace) return;
+            const diff = await ipc.gitDiff(workspace.id, rel, staged);
+            setReviewingProposal(null);
+            setGitDiffPreview({ title: `${staged ? 'Staged' : 'Working'} Diff: ${rel}`, diff });
+          }}
+        />
+
+        <main className="hw-center-column">
+          <EditorPane
+            theme={preferences.theme}
+            fontSize={preferences.fontSize}
+            tabSize={preferences.tabSize}
+            wordWrap={preferences.wordWrap}
+            vimMode={preferences.vimMode}
+            buffers={buffers}
+            activePath={activePath}
+            splitPath={splitPath}
+            diagnostics={diagnostics}
+            reviewingProposal={reviewingProposal}
+            conflictReview={conflictReview}
+            gitDiffPreview={gitDiffPreview}
+            jumpTarget={jumpTarget}
+            onSelectTab={setActivePath}
+            onCloseTab={(rel) => {
+              setBuffers((prev) => prev.filter((b) => b.relativePath !== rel));
+              if (activePath === rel) {
+                const remaining = buffers.filter((b) => b.relativePath !== rel);
+                setActivePath(remaining[0]?.relativePath ?? null);
+              }
+              if (splitPath === rel) setSplitPath(null);
+            }}
+            onToggleSplit={() =>
+              setSplitPath((cur) =>
+                cur ? null : buffers.find((b) => b.relativePath !== activePath)?.relativePath ?? activePath
+              )
+            }
+            onChangeBuffer={handleChangeBuffer}
+            onSaveBuffer={(rel, force) => void handleSaveBuffer(rel, force)}
+            onReloadFromDisk={(rel) => void handleReloadFromDisk(rel)}
+            onSelectionChange={setSelection}
+            onGoToDefinition={(rel, line, col) => void handleGoToDefinition(rel, line, col)}
+            onCloseReview={() => setReviewingProposal(null)}
+            onApplyProposal={handleApplyProposal}
+            onRejectProposal={async (id) => {
+              await ipc.rejectPatch(id);
+              setReviewingProposal(null);
+            }}
+            onUndoProposal={handleUndoProposal}
+            onApplyConflictResolution={async (proposalId, resolvedFiles, markAs) => {
+              await ipc.applyResolvedPatch({ proposalId, resolvedFiles, markAs });
+              setConflictReview(null);
+              await syncBuffersFromDiskPaths(resolvedFiles.map((f) => f.relativePath));
+              showToast(`Applied conflict resolution (${markAs}).`);
+            }}
+            onCloseGitDiff={() => setGitDiffPreview(null)}
+            onVimStatusChange={setVimStatus}
+          />
+
+          <TerminalPanel
+            theme={preferences.theme}
+            workspaceId={workspace?.id ?? null}
+            allowedTasks={workspace?.allowedTasks ?? []}
+            taskRuns={taskRuns}
+            diagnostics={diagnostics}
+            onJumpToDiagnostic={(d) => void openFile(d.relativePath, d.startLine, d.startColumn)}
+            onRunTask={async (taskId, customCmd) => {
+              if (!workspace) return;
+              if (taskId) {
+                await ipc.runTask({ workspaceId: workspace.id, taskId });
+              } else if (customCmd) {
+                const parts = customCmd.split(/\s+/).filter(Boolean);
+                const [command, ...args] = parts;
+                if (command) {
+                  await ipc.runTask({ workspaceId: workspace.id, command, args, name: customCmd });
+                }
+              }
+            }}
+            onStopTask={async (taskId) => {
+              await ipc.stopTask(taskId);
+            }}
+            terminalEventStreamRef={terminalEventStreamRef}
+          />
+        </main>
+
+        {agentOpen && (
+          <MalvekPanel
+            agentName={preferences.branding.agentName}
+            workspaceId={workspace?.id ?? null}
+            mode={agentMode}
+            onModeChange={setAgentMode}
+            profiles={profiles}
+            selectedProfileId={selectedProfileId}
+            selectedModelId={selectedModelId}
+            onSelectProvider={(profileId, modelId) => {
+              setSelectedProfileId(profileId);
+              setSelectedModelId(modelId);
+              if (workspace) {
+                void ipc.updateWorkspaceSettings({ workspaceId: workspace.id, providerProfileId: profileId, modelId });
+              }
+            }}
+            onOpenSettings={(t) => {
+              setSettingsTab(t ?? 'models');
+              setSettingsOpen(true);
+            }}
+            sessions={sessions}
+            activeSessionId={activeSessionId}
+            onSelectSession={(id) => void loadSession(id)}
+            onNewSession={() => {
+              setActiveSessionId(null);
+              setMessages([]);
+              setRuns([]);
+              setProposals([]);
+            }}
+            onDeleteSession={async (id) => {
+              await ipc.deleteSession(id);
+              setActiveSessionId(null);
+              setMessages([]);
+              setRuns([]);
+              setProposals([]);
+              if (workspace) setSessions(await ipc.listSessions(workspace.id));
+            }}
+            onExportSession={async (id) => {
+              const bundle = await ipc.exportSession(id);
+              const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = `hexwright-session-${id}.json`;
+              a.click();
+              URL.revokeObjectURL(url);
+            }}
+            messages={messages}
+            runs={runs}
+            toolCallsByRun={toolCallsByRun}
+            proposals={proposals}
+            activeRun={activeRun}
+            streamingText={streamingText}
+            selection={selection}
+            contextPreview={contextPreview}
+            pinnedFiles={pinnedFiles}
+            excludedFiles={excludedFiles}
+            onTogglePinFile={(rel) =>
+              setPinnedFiles((prev) => (prev.includes(rel) ? prev.filter((x) => x !== rel) : [...prev, rel]))
+            }
+            onToggleExcludeFile={(rel) =>
+              setExcludedFiles((prev) => (prev.includes(rel) ? prev.filter((x) => x !== rel) : [...prev, rel]))
+            }
+            prompt={prompt}
+            onPromptChange={setPrompt}
+            onSend={handleSendToMalvek}
+            onStop={async () => {
+              if (activeRun) await ipc.stopRun(activeRun.id);
+            }}
+            onOpenCitation={(rel, line) => void openFile(rel, line)}
+            onInspectProposal={(p) => {
+              setGitDiffPreview(null);
+              setReviewingProposal(p);
+            }}
+            onApplyProposal={(id) => handleApplyProposal(id)}
+            onUndoProposal={handleUndoProposal}
+            onRejectProposal={async (id) => {
+              await ipc.rejectPatch(id);
+            }}
+            onCollapse={() => setAgentOpen(false)}
+            recoveryInterruptedRuns={recoveryInterruptedRuns}
+          />
+        )}
+      </div>
+
+      {/* Bottom Status Bar */}
+      <footer className="hw-statusbar" role="status">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <span>{gitState?.isGitRepo ? `Git: ${gitState.branch ?? 'HEAD'}` : 'No Git'}</span>
+          <span>Problems: {diagnostics.length}</span>
+          {vimStatus && (
+            <span className="hw-badge hw-badge-accent" data-testid="vim-status-badge">
+              {vimStatus}
+            </span>
+          )}
+          {toast && <span style={{ color: 'var(--hw-accent-bright)', fontWeight: 600 }}>{toast}</span>}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <span>Theme: {preferences.theme === 'glass-dark' ? 'Liquid Glass Dark' : 'Liquid Glass Light'}</span>
+          <span>Vault: {vaultBackend}</span>
+          <span>{activePath ?? 'No file open'}</span>
+        </div>
+      </footer>
+
+      <SettingsModal
+        open={settingsOpen}
+        initialTab={settingsTab}
+        preferences={preferences}
+        vaultBackend={vaultBackend}
+        isolationNote={isolationNote}
+        profiles={profiles}
+        workspace={workspace}
+        localRuntimeStatus={localRuntimeStatus}
+        onClose={() => setSettingsOpen(false)}
+        onUpdatePreferences={handleUpdatePreferences}
+        onRefreshProviders={refreshProviders}
+        onUpdateWorkspace={async (patch) => {
+          if (!workspace) return;
+          const updated = await ipc.updateWorkspaceSettings({ workspaceId: workspace.id, ...patch });
+          setWorkspace(updated);
+        }}
+        onDeleteWorkspaceHistory={async () => {
+          if (!workspace) return;
+          await ipc.deleteWorkspaceHistory(workspace.id);
+          setSessions([]);
+          setMessages([]);
+          setRuns([]);
+          setProposals([]);
+          setTaskRuns([]);
+          showToast('Deleted local history for this workspace.');
+        }}
+      />
+
+      <CommandPalette open={paletteOpen} actions={paletteActions} onClose={() => setPaletteOpen(false)} />
+    </div>
+  );
+};

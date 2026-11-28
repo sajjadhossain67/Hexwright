@@ -1,0 +1,603 @@
+import React, { useState } from 'react';
+import {
+  AlertTriangle,
+  Check,
+  ChevronRight,
+  Download,
+  Eye,
+  FileDiff,
+  Pin,
+  Plus,
+  RotateCcw,
+  Send,
+  ShieldAlert,
+  Sparkles,
+  Square,
+  Trash2,
+  X
+} from 'lucide-react';
+import {
+  AgentMode,
+  ContextPreview,
+  EditorSelection,
+  MessageRecord,
+  PatchProposal,
+  ProviderProfile,
+  RunRecord,
+  SessionRecord,
+  ToolCallLog
+} from '@hexwright/contracts';
+
+interface MalvekPanelProps {
+  agentName: string;
+  workspaceId: string | null;
+  mode: AgentMode;
+  onModeChange: (m: AgentMode) => void;
+  profiles: ProviderProfile[];
+  selectedProfileId: string | null;
+  selectedModelId: string;
+  onSelectProvider: (profileId: string, modelId: string) => void;
+  onOpenSettings: (tab?: 'models' | 'local' | 'workspace' | 'appearance') => void;
+  sessions: SessionRecord[];
+  activeSessionId: string | null;
+  onSelectSession: (sessionId: string) => void;
+  onNewSession: () => void;
+  onDeleteSession: (sessionId: string) => void;
+  onExportSession: (sessionId: string) => void;
+  messages: MessageRecord[];
+  runs: RunRecord[];
+  toolCallsByRun: Record<string, ToolCallLog[]>;
+  proposals: PatchProposal[];
+  activeRun: RunRecord | null;
+  streamingText: string;
+  selection: EditorSelection | null;
+  contextPreview: ContextPreview | null;
+  pinnedFiles: string[];
+  excludedFiles: string[];
+  onTogglePinFile: (relPath: string) => void;
+  onToggleExcludeFile: (relPath: string) => void;
+  prompt: string;
+  onPromptChange: (val: string) => void;
+  onSend: (confirmedHostedSwitch?: boolean) => Promise<void>;
+  onStop: () => Promise<void>;
+  onOpenCitation: (relativePath: string, line: number) => void;
+  onInspectProposal: (proposal: PatchProposal) => void;
+  onApplyProposal: (proposalId: string) => Promise<void>;
+  onUndoProposal: (proposalId: string) => Promise<void>;
+  onRejectProposal: (proposalId: string) => Promise<void>;
+  onCollapse: () => void;
+  recoveryInterruptedRuns: RunRecord[];
+}
+
+export const MalvekPanel: React.FC<MalvekPanelProps> = ({
+  agentName,
+  workspaceId,
+  mode,
+  onModeChange,
+  profiles,
+  selectedProfileId,
+  selectedModelId,
+  onSelectProvider,
+  onOpenSettings,
+  sessions,
+  activeSessionId,
+  onSelectSession,
+  onNewSession,
+  onDeleteSession,
+  onExportSession,
+  messages,
+  runs,
+  toolCallsByRun,
+  proposals,
+  activeRun,
+  streamingText,
+  selection,
+  contextPreview,
+  pinnedFiles,
+  excludedFiles,
+  onTogglePinFile,
+  onToggleExcludeFile,
+  prompt,
+  onPromptChange,
+  onSend,
+  onStop,
+  onOpenCitation,
+  onInspectProposal,
+  onApplyProposal,
+  onUndoProposal,
+  onRejectProposal,
+  onCollapse,
+  recoveryInterruptedRuns
+}) => {
+  const [showContextDrawer, setShowContextDrawer] = useState(false);
+  const [pendingHostedConfirm, setPendingHostedConfirm] = useState(false);
+
+  const activeProfile = profiles.find((p) => p.id === selectedProfileId) ?? null;
+  const isRunning = Boolean(
+    activeRun && ['planning', 'streaming', 'applying', 'testing'].includes(activeRun.status)
+  );
+
+  const handleSubmit = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!prompt.trim() || isRunning) return;
+    if (contextPreview?.switchingFromLocalToHosted && !pendingHostedConfirm) {
+      setPendingHostedConfirm(true);
+      return;
+    }
+    setPendingHostedConfirm(false);
+    await onSend(true);
+  };
+
+  return (
+    <aside className="hw-glass-pane hw-right-agent" aria-label={`${agentName} coding agent panel`} data-testid="malvek-panel">
+      {/* Header */}
+      <div className="hw-pane-header">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <Sparkles size={15} style={{ color: 'var(--hw-accent-bright)' }} />
+          <span style={{ fontWeight: 650 }}>{agentName}</span>
+          {activeProfile && (
+            <span className={`hw-badge ${activeProfile.isLocal ? 'hw-badge-local' : 'hw-badge-hosted'}`}>
+              {activeProfile.isLocal ? 'Local' : 'Hosted'}
+            </span>
+          )}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          <button
+            type="button"
+            className="hw-btn hw-btn-ghost hw-btn-icon"
+            title="New session"
+            aria-label="New session"
+            onClick={onNewSession}
+            data-testid="btn-new-session"
+          >
+            <Plus size={14} />
+          </button>
+          {activeSessionId && (
+            <>
+              <button
+                type="button"
+                className="hw-btn hw-btn-ghost hw-btn-icon"
+                title="Export session JSON"
+                aria-label="Export session"
+                onClick={() => onExportSession(activeSessionId)}
+              >
+                <Download size={13} />
+              </button>
+              <button
+                type="button"
+                className="hw-btn hw-btn-ghost hw-btn-icon"
+                title="Delete session"
+                aria-label="Delete session"
+                onClick={() => onDeleteSession(activeSessionId)}
+              >
+                <Trash2 size={13} />
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            className="hw-btn hw-btn-ghost hw-btn-icon"
+            title={`Collapse ${agentName}`}
+            aria-label={`Collapse ${agentName}`}
+            onClick={onCollapse}
+          >
+            <ChevronRight size={14} />
+          </button>
+        </div>
+      </div>
+
+      {/* Mode Switcher & Model Selector Bar */}
+      <div style={{ padding: '8px 10px', borderBottom: '1px solid var(--hw-border)', display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+          <div className="hw-pill-segment" role="tablist" aria-label="Agent mode">
+            {(['ask', 'plan', 'build'] as AgentMode[]).map((m) => (
+              <button
+                key={m}
+                type="button"
+                role="tab"
+                aria-selected={mode === m}
+                className={mode === m ? 'active' : ''}
+                onClick={() => onModeChange(m)}
+                data-testid={`agent-mode-${m}`}
+              >
+                {m.charAt(0).toUpperCase() + m.slice(1)}
+              </button>
+            ))}
+          </div>
+
+          {sessions.length > 0 && (
+            <select
+              className="hw-select"
+              style={{ width: 138, padding: '4px 6px', fontSize: 11.5 }}
+              aria-label="Session history"
+              value={activeSessionId ?? ''}
+              onChange={(e) => e.target.value && onSelectSession(e.target.value)}
+            >
+              <option value="">New Session</option>
+              {sessions.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.title.slice(0, 26)}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+
+        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+          <select
+            className="hw-select"
+            style={{ flex: 1, padding: '5px 8px', fontSize: 12 }}
+            aria-label="Active model profile"
+            value={selectedProfileId ?? ''}
+            onChange={(e) => {
+              const p = profiles.find((pr) => pr.id === e.target.value);
+              if (p) onSelectProvider(p.id, p.modelId);
+            }}
+            data-testid="select-agent-provider"
+          >
+            {profiles.length === 0 ? (
+              <option value="">Configure a model in Settings...</option>
+            ) : (
+              profiles.map((p) => (
+                <option key={p.id} value={p.id}>
+                  [{p.isLocal ? 'Local' : 'Hosted'}] {p.displayName} — {p.modelId}
+                </option>
+              ))
+            )}
+          </select>
+          <button type="button" className="hw-btn" onClick={() => onOpenSettings('models')}>
+            Models
+          </button>
+        </div>
+      </div>
+
+      {/* Transcript & Proposals */}
+      <div className="hw-scroll" style={{ padding: 10 }}>
+        {recoveryInterruptedRuns.length > 0 && (
+          <div className="hw-banner-warn" style={{ marginBottom: 8 }} data-testid="recovery-banner">
+            <strong>Restart Recovery:</strong> {recoveryInterruptedRuns.length} run(s) were interrupted during restart and marked{' '}
+            <code>interrupted</code>. Pending commands were not automatically replayed.
+          </div>
+        )}
+
+        {!workspaceId ? (
+          <div className="hw-card" style={{ color: 'var(--hw-text-secondary)' }}>
+            Open a repository folder first. You can edit files right away and connect a hosted or local model whenever ready.
+          </div>
+        ) : messages.length === 0 && !isRunning ? (
+          <div className="hw-card" style={{ color: 'var(--hw-text-secondary)', lineHeight: 1.5 }}>
+            <div style={{ fontWeight: 600, color: 'var(--hw-text-primary)', marginBottom: 4 }}>
+              {mode === 'ask' && 'Ask with file & line citations'}
+              {mode === 'plan' && 'Plan ordered multi-file changes'}
+              {mode === 'build' && 'Build with reviewable patches & real test execution'}
+            </div>
+            Select code in the editor or describe a bug below. You can inspect every file sent to the model before clicking Send.
+          </div>
+        ) : null}
+
+        {messages.map((m) => (
+          <div key={m.id} className={`hw-msg ${m.role === 'user' ? 'hw-msg-user' : ''}`} data-testid={`chat-msg-${m.role}`}>
+            <div style={{ fontSize: 10.5, fontWeight: 650, color: 'var(--hw-text-muted)', marginBottom: 4, textTransform: 'uppercase' }}>
+              {m.role === 'user' ? 'You' : agentName}
+            </div>
+            <div>{m.content}</div>
+            {m.citations.length > 0 && (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 8 }}>
+                {m.citations.map((c, idx) => (
+                  <button
+                    key={`${c.relativePath}:${c.startLine}:${idx}`}
+                    type="button"
+                    className="hw-badge hw-badge-accent"
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => onOpenCitation(c.relativePath, c.startLine)}
+                  >
+                    {c.relativePath}:{c.startLine}
+                    {c.endLine > c.startLine ? `-${c.endLine}` : ''}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        ))}
+
+        {/* Live streaming output */}
+        {isRunning && (
+          <div className="hw-msg" data-testid="malvek-streaming-msg">
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+              <span className="hw-badge hw-badge-accent">
+                {activeRun?.status.toUpperCase()} · {activeRun?.modelId}
+              </span>
+            </div>
+            <div>{streamingText || 'Thinking...'}</div>
+          </div>
+        )}
+
+        {/* Recent Runs Status & Tool Calls */}
+        {runs.slice(0, 3).map((r) => {
+          const tcs = toolCallsByRun[r.id] ?? [];
+          return (
+            <div key={r.id} className="hw-card" style={{ fontSize: 11.5 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                <span
+                  className={`hw-badge ${
+                    r.status === 'completed'
+                      ? 'hw-badge-local'
+                      : r.status === 'failed'
+                        ? 'hw-badge-error'
+                        : r.status === 'interrupted' || r.status === 'cancelled'
+                          ? 'hw-badge-warn'
+                          : 'hw-badge-accent'
+                  }`}
+                >
+                  {r.status.toUpperCase()}
+                </span>
+                <span style={{ color: 'var(--hw-text-secondary)' }}>
+                  {r.providerName} / {r.modelId}
+                </span>
+                <span style={{ color: 'var(--hw-text-muted)' }}>
+                  {r.usage?.known ? `${r.usage.totalTokens ?? '?'} tok` : 'Usage: unknown'}
+                </span>
+              </div>
+              {r.error && (
+                <div className="hw-banner-error" style={{ marginTop: 6 }}>
+                  <strong>{r.error.code}:</strong> {r.error.message}
+                </div>
+              )}
+              {r.interruptedReason && (
+                <div className="hw-banner-warn" style={{ marginTop: 6 }}>
+                  {r.interruptedReason}
+                </div>
+              )}
+              {tcs.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 6 }}>
+                  {tcs.map((tc) => (
+                    <div key={tc.id} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <span
+                        className={`hw-badge ${
+                          tc.status === 'denied' || tc.status === 'failed'
+                            ? 'hw-badge-error'
+                            : tc.status === 'deduplicated'
+                              ? 'hw-badge-warn'
+                              : 'hw-badge-local'
+                        }`}
+                      >
+                        {tc.toolName}: {tc.status}
+                      </span>
+                      <span style={{ color: 'var(--hw-text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {tc.resultSummary}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })}
+
+        {/* Proposed / Applied Multi-File Patches */}
+        {proposals.map((p) => (
+          <div key={p.id} className="hw-card" data-testid={`proposal-card-${p.id}`}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <FileDiff size={14} style={{ color: 'var(--hw-accent-bright)' }} />
+                <span style={{ fontWeight: 600 }}>{p.summary}</span>
+              </div>
+              <span
+                className={`hw-badge ${
+                  p.status === 'applied' || p.status === 'partially_applied'
+                    ? 'hw-badge-local'
+                    : p.status === 'conflict' || p.status === 'rejected'
+                      ? 'hw-badge-error'
+                      : 'hw-badge-accent'
+                }`}
+              >
+                {p.status}
+              </span>
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginBottom: 8 }}>
+              {p.files.map((f) => (
+                <span key={f.relativePath} className="hw-badge hw-mono">
+                  {f.relativePath} ({f.hunks.length} hunk{f.hunks.length === 1 ? '' : 's'})
+                </span>
+              ))}
+            </div>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="hw-btn"
+                onClick={() => onInspectProposal(p)}
+                data-testid={`btn-review-proposal-${p.id}`}
+              >
+                <Eye size={12} /> Review Diff
+              </button>
+              {(p.status === 'pending' || p.status === 'conflict') && (
+                <>
+                  <button
+                    type="button"
+                    className="hw-btn hw-btn-primary"
+                    onClick={() => void onApplyProposal(p.id)}
+                    data-testid={`btn-apply-proposal-${p.id}`}
+                  >
+                    <Check size={12} /> Apply
+                  </button>
+                  <button type="button" className="hw-btn hw-btn-danger" onClick={() => void onRejectProposal(p.id)}>
+                    <X size={12} /> Reject
+                  </button>
+                </>
+              )}
+              {(p.status === 'applied' || p.status === 'partially_applied') && (
+                <button
+                  type="button"
+                  className="hw-btn"
+                  onClick={() => void onUndoProposal(p.id)}
+                  data-testid={`btn-undo-proposal-${p.id}`}
+                >
+                  <RotateCcw size={12} /> Undo Agent Edits
+                </button>
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      {/* Composer + Outgoing Context Disclosure */}
+      <form
+        onSubmit={handleSubmit}
+        style={{
+          borderTop: '1px solid var(--hw-border)',
+          padding: 10,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 8,
+          background: 'var(--hw-glass-subtle)'
+        }}
+      >
+        {/* Local-to-Hosted Switch Preview Confirmation */}
+        {pendingHostedConfirm && contextPreview && (
+          <div className="hw-banner-warn" style={{ display: 'flex', flexDirection: 'column', gap: 6 }} data-testid="hosted-switch-warning">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
+              <ShieldAlert size={14} /> Switching Local Session to Hosted Provider
+            </div>
+            <div>
+              Destination: <strong>{contextPreview.destination.providerName}</strong> ({contextPreview.destination.endpointUrl})
+              <br />
+              Will transmit <strong>{contextPreview.conversationTurnsIncluded}</strong> prior turn(s) and{' '}
+              <strong>{contextPreview.included.length}</strong> context item(s):{' '}
+              {contextPreview.included
+                .map((i) => i.relativePath || i.kind)
+                .filter(Boolean)
+                .join(', ')}
+            </div>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button type="button" className="hw-btn hw-btn-primary" onClick={() => void handleSubmit()}>
+                Confirm & Send to Hosted
+              </button>
+              <button type="button" className="hw-btn" onClick={() => setPendingHostedConfirm(false)}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Active Selection & Outgoing Context Summary Row */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className="hw-btn"
+            style={{ height: 24, fontSize: 11 }}
+            onClick={() => setShowContextDrawer((v) => !v)}
+            data-testid="btn-toggle-context-preview"
+          >
+            <Eye size={11} />
+            Context: {contextPreview?.included.length ?? 0} item(s)
+            {selection ? ` · Sel ${selection.relativePath}:${selection.startLine}-${selection.endLine}` : ''}
+          </button>
+          <span style={{ fontSize: 11, color: 'var(--hw-text-muted)' }}>
+            → {activeProfile ? `${activeProfile.displayName} (${selectedModelId || activeProfile.modelId})` : 'No model'}
+          </span>
+        </div>
+
+        {/* Overflow alert */}
+        {contextPreview?.overflowed && (
+          <div className="hw-banner-warn" style={{ fontSize: 11.5, display: 'flex', alignItems: 'center', gap: 6 }}>
+            <AlertTriangle size={13} />
+            <span>
+              {contextPreview.pinnedOverflowed
+                ? 'Pinned selection exceeds context limit. Narrow pinned files before sending.'
+                : `${contextPreview.dropped.length} non-pinned item(s) dropped to fit context window.`}
+            </span>
+          </div>
+        )}
+
+        {/* Expandable Outgoing Context Inspector */}
+        {showContextDrawer && contextPreview && (
+          <div className="hw-card" style={{ margin: 0, maxHeight: 150, overflow: 'auto', fontSize: 11.5 }} data-testid="context-preview-drawer">
+            <div style={{ fontWeight: 600, marginBottom: 4 }}>
+              Outgoing Payload ({contextPreview.totalChars.toLocaleString()} / {contextPreview.budgetChars.toLocaleString()} chars ·{' '}
+              {contextPreview.destination.isLocal ? 'Local' : contextPreview.destination.endpointUrl})
+            </div>
+            {contextPreview.included.map((item) => (
+              <div key={item.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '2px 0' }}>
+                <span>
+                  {item.pinned ? '📌 ' : ''}
+                  {item.relativePath ?? item.kind}
+                  {item.isDirty ? ` (unsaved v${item.bufferVersion})` : ''}
+                </span>
+                {item.relativePath && (
+                  <div style={{ display: 'flex', gap: 4 }}>
+                    <button
+                      type="button"
+                      className="hw-btn hw-btn-ghost"
+                      style={{ height: 20, padding: '0 6px', fontSize: 10.5 }}
+                      onClick={() => onTogglePinFile(item.relativePath!)}
+                    >
+                      <Pin size={10} /> {pinnedFiles.includes(item.relativePath) ? 'Unpin' : 'Pin'}
+                    </button>
+                    <button
+                      type="button"
+                      className="hw-btn hw-btn-ghost"
+                      style={{ height: 20, padding: '0 6px', fontSize: 10.5 }}
+                      onClick={() => onToggleExcludeFile(item.relativePath!)}
+                    >
+                      {excludedFiles.includes(item.relativePath) ? 'Include' : 'Exclude'}
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+            {contextPreview.dropped.length > 0 && (
+              <div style={{ marginTop: 6, color: 'var(--hw-warning)' }}>
+                Dropped: {contextPreview.dropped.map((d) => d.relativePath ?? d.kind).join(', ')}
+              </div>
+            )}
+          </div>
+        )}
+
+        <textarea
+          className="hw-textarea"
+          rows={3}
+          placeholder={
+            mode === 'ask'
+              ? `Ask ${agentName} about the selected code...`
+              : mode === 'plan'
+                ? `Ask ${agentName} to plan a multi-file change...`
+                : `Tell ${agentName} what bug to fix or feature to build...`
+          }
+          value={prompt}
+          onChange={(e) => onPromptChange(e.target.value)}
+          onKeyDown={(e) => {
+            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+              e.preventDefault();
+              void handleSubmit();
+            }
+          }}
+          data-testid="input-malvek-prompt"
+        />
+
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <span style={{ fontSize: 11, color: 'var(--hw-text-muted)' }}>Ctrl+Enter to send</span>
+          <div style={{ display: 'flex', gap: 6 }}>
+            {isRunning && (
+              <button
+                type="button"
+                className="hw-btn hw-btn-danger"
+                onClick={() => void onStop()}
+                data-testid="btn-malvek-stop"
+              >
+                <Square size={12} /> Stop
+              </button>
+            )}
+            <button
+              type="submit"
+              className="hw-btn hw-btn-primary"
+              disabled={!workspaceId || !selectedProfileId || !prompt.trim() || isRunning}
+              data-testid="btn-malvek-send"
+            >
+              <Send size={12} /> Send
+            </button>
+          </div>
+        </div>
+      </form>
+    </aside>
+  );
+};

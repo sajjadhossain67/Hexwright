@@ -1,0 +1,681 @@
+import React, { useEffect, useRef, useState } from 'react';
+import * as monaco from 'monaco-editor';
+import {
+  AlertTriangle,
+  Check,
+  Columns2,
+  FileDiff,
+  Navigation,
+  RotateCcw,
+  Save,
+  X
+} from 'lucide-react';
+import {
+  DiagnosticItem,
+  EditorBuffer,
+  EditorSelection,
+  PatchProposal,
+  ThemeMode,
+  UndoConflict
+} from '@hexwright/contracts';
+import { attachVimController, VimModeState } from '../lib/vimController';
+
+export interface ActiveConflictReview {
+  proposalId: string;
+  mode: 'apply' | 'undo';
+  files: Array<{
+    relativePath: string;
+    baseContent: string;
+    currentContent: string;
+    incomingContent: string;
+    resolvedContent: string;
+  }>;
+}
+
+interface EditorPaneProps {
+  theme: ThemeMode;
+  fontSize: number;
+  tabSize: number;
+  wordWrap: boolean;
+  vimMode: boolean;
+  buffers: EditorBuffer[];
+  activePath: string | null;
+  splitPath: string | null;
+  diagnostics: DiagnosticItem[];
+  reviewingProposal: PatchProposal | null;
+  conflictReview: ActiveConflictReview | null;
+  gitDiffPreview: { title: string; diff: string } | null;
+  jumpTarget: { relativePath: string; line: number; column?: number; nonce: number } | null;
+  onSelectTab: (relativePath: string) => void;
+  onCloseTab: (relativePath: string) => void;
+  onToggleSplit: () => void;
+  onChangeBuffer: (relativePath: string, nextContent: string) => void;
+  onSaveBuffer: (relativePath: string, force?: boolean) => void;
+  onReloadFromDisk: (relativePath: string) => void;
+  onSelectionChange: (sel: EditorSelection | null) => void;
+  onGoToDefinition: (relativePath: string, line: number, column: number) => void;
+  onCloseReview: () => void;
+  onApplyProposal: (proposalId: string, acceptedHunkIds?: Record<string, string[]>) => Promise<void>;
+  onRejectProposal: (proposalId: string) => Promise<void>;
+  onUndoProposal: (proposalId: string) => Promise<void>;
+  onApplyConflictResolution: (
+    proposalId: string,
+    resolvedFiles: Array<{ relativePath: string; content: string }>,
+    markAs: 'applied' | 'undone'
+  ) => Promise<void>;
+  onCloseGitDiff: () => void;
+  onVimStatusChange: (status: string | null) => void;
+}
+
+export const EditorPane: React.FC<EditorPaneProps> = ({
+  theme,
+  fontSize,
+  tabSize,
+  wordWrap,
+  vimMode,
+  buffers,
+  activePath,
+  splitPath,
+  diagnostics,
+  reviewingProposal,
+  conflictReview,
+  gitDiffPreview,
+  jumpTarget,
+  onSelectTab,
+  onCloseTab,
+  onToggleSplit,
+  onChangeBuffer,
+  onSaveBuffer,
+  onReloadFromDisk,
+  onSelectionChange,
+  onGoToDefinition,
+  onCloseReview,
+  onApplyProposal,
+  onRejectProposal,
+  onUndoProposal,
+  onApplyConflictResolution,
+  onCloseGitDiff,
+  onVimStatusChange
+}) => {
+  const primaryMountRef = useRef<HTMLDivElement | null>(null);
+  const splitMountRef = useRef<HTMLDivElement | null>(null);
+  const diffMountRef = useRef<HTMLDivElement | null>(null);
+  const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
+  const splitEditorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
+  const diffEditorRef = useRef<monaco.editor.IStandaloneDiffEditor | null>(null);
+  const suppressChangeRef = useRef(false);
+
+  const [selectedProposalFileIdx, setSelectedProposalFileIdx] = useState(0);
+  const [hunkAcceptance, setHunkAcceptance] = useState<Record<string, Set<string>>>({});
+  const [resolvedConflictDrafts, setResolvedConflictDrafts] = useState<Record<string, string>>({});
+
+  const activeBuffer = buffers.find((b) => b.relativePath === activePath) ?? null;
+  const splitBuffer = splitPath ? buffers.find((b) => b.relativePath === splitPath) ?? null : null;
+  const monacoTheme = theme === 'glass-light' ? 'hexwright-glass-light' : 'hexwright-glass-dark';
+
+  // Reset hunk selections when switching proposal
+  useEffect(() => {
+    if (!reviewingProposal) return;
+    setSelectedProposalFileIdx(0);
+    const map: Record<string, Set<string>> = {};
+    for (const f of reviewingProposal.files) {
+      map[f.relativePath] = new Set(f.hunks.filter((h) => h.accepted).map((h) => h.id));
+    }
+    setHunkAcceptance(map);
+  }, [reviewingProposal?.id]);
+
+  // Reset conflict resolution drafts when conflict review opens
+  useEffect(() => {
+    if (!conflictReview) return;
+    const drafts: Record<string, string> = {};
+    for (const f of conflictReview.files) {
+      drafts[f.relativePath] = f.resolvedContent;
+    }
+    setResolvedConflictDrafts(drafts);
+  }, [conflictReview]);
+
+  // Mount primary Monaco editor
+  useEffect(() => {
+    if (!primaryMountRef.current || reviewingProposal || conflictReview || gitDiffPreview) {
+      editorRef.current?.dispose();
+      editorRef.current = null;
+      return;
+    }
+    const ed = monaco.editor.create(primaryMountRef.current, {
+      value: activeBuffer?.content ?? '',
+      language: activeBuffer?.language ?? 'plaintext',
+      theme: monacoTheme,
+      automaticLayout: true,
+      minimap: { enabled: false },
+      fontSize,
+      tabSize,
+      wordWrap: wordWrap ? 'on' : 'off',
+      fontFamily: "'Cascadia Code', 'JetBrains Mono', Consolas, monospace",
+      smoothScrolling: true,
+      cursorBlinking: 'smooth',
+      renderWhitespace: 'selection',
+      padding: { top: 10, bottom: 10 }
+    });
+    editorRef.current = ed;
+
+    const changeSub = ed.onDidChangeModelContent(() => {
+      if (suppressChangeRef.current) return;
+      const curPath = activePathRef.current;
+      if (curPath) {
+        onChangeBuffer(curPath, ed.getValue());
+      }
+    });
+
+    const selSub = ed.onDidChangeCursorSelection(() => {
+      const curPath = activePathRef.current;
+      const model = ed.getModel();
+      const sel = ed.getSelection();
+      if (!curPath || !model || !sel || sel.isEmpty()) {
+        onSelectionChange(null);
+        return;
+      }
+      onSelectionChange({
+        relativePath: curPath,
+        startLine: sel.startLineNumber,
+        endLine: sel.endLineNumber,
+        startColumn: sel.startColumn,
+        endColumn: sel.endColumn,
+        selectedText: model.getValueInRange(sel)
+      });
+    });
+
+    ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
+      if (activePathRef.current) onSaveBuffer(activePathRef.current);
+    });
+
+    ed.addCommand(monaco.KeyCode.F12, () => {
+      const pos = ed.getPosition();
+      if (activePathRef.current && pos) {
+        onGoToDefinition(activePathRef.current, pos.lineNumber, pos.column);
+      }
+    });
+
+    return () => {
+      changeSub.dispose();
+      selSub.dispose();
+      ed.dispose();
+      editorRef.current = null;
+    };
+  }, [Boolean(reviewingProposal), Boolean(conflictReview), Boolean(gitDiffPreview)]);
+
+  const activePathRef = useRef<string | null>(activePath);
+  activePathRef.current = activePath;
+
+  // Sync active buffer content & language into primary Monaco editor
+  useEffect(() => {
+    const ed = editorRef.current;
+    if (!ed || !activeBuffer) return;
+    const model = ed.getModel();
+    if (!model) return;
+    if (model.getLanguageId() !== activeBuffer.language) {
+      monaco.editor.setModelLanguage(model, activeBuffer.language);
+    }
+    if (ed.getValue() !== activeBuffer.content) {
+      suppressChangeRef.current = true;
+      const pos = ed.getPosition();
+      ed.setValue(activeBuffer.content);
+      if (pos) ed.setPosition(pos);
+      suppressChangeRef.current = false;
+    }
+  }, [activeBuffer?.relativePath, activeBuffer?.content, activeBuffer?.language]);
+
+  // Sync theme and editor options
+  useEffect(() => {
+    monaco.editor.setTheme(monacoTheme);
+    editorRef.current?.updateOptions({ fontSize, tabSize, wordWrap: wordWrap ? 'on' : 'off' });
+    splitEditorRef.current?.updateOptions({ fontSize, tabSize, wordWrap: wordWrap ? 'on' : 'off' });
+  }, [monacoTheme, fontSize, tabSize, wordWrap]);
+
+  // Attach optional Vim controller
+  useEffect(() => {
+    const ed = editorRef.current;
+    if (!ed || !vimMode) {
+      onVimStatusChange(null);
+      return;
+    }
+    const handle = attachVimController(ed, {
+      onModeChange: (m: VimModeState, pending: string) => {
+        onVimStatusChange(pending ? `VIM ${m} ${pending}` : `VIM ${m}`);
+      },
+      onSave: () => {
+        if (activePathRef.current) onSaveBuffer(activePathRef.current);
+      }
+    });
+    return () => handle.dispose();
+  }, [vimMode, Boolean(reviewingProposal), Boolean(conflictReview), Boolean(gitDiffPreview)]);
+
+  // Sync TS/JS diagnostics markers
+  useEffect(() => {
+    const ed = editorRef.current;
+    const model = ed?.getModel();
+    if (!model || !activePath) return;
+    const fileDiags = diagnostics.filter((d) => d.relativePath === activePath);
+    monaco.editor.setModelMarkers(
+      model,
+      'hexwright-ts',
+      fileDiags.map((d) => ({
+        startLineNumber: d.startLine,
+        startColumn: d.startColumn,
+        endLineNumber: d.endLine,
+        endColumn: d.endColumn,
+        message: `${d.message} (TS${d.code})`,
+        severity:
+          d.severity === 'error'
+            ? monaco.MarkerSeverity.Error
+            : d.severity === 'warning'
+              ? monaco.MarkerSeverity.Warning
+              : monaco.MarkerSeverity.Info
+      }))
+    );
+  }, [diagnostics, activePath]);
+
+  // Handle jump-to-line targets
+  useEffect(() => {
+    const ed = editorRef.current;
+    if (!ed || !jumpTarget || jumpTarget.relativePath !== activePath) return;
+    ed.revealLineInCenter(jumpTarget.line);
+    ed.setPosition({ lineNumber: jumpTarget.line, column: jumpTarget.column ?? 1 });
+    ed.focus();
+  }, [jumpTarget?.nonce, activePath]);
+
+  // Mount secondary split Monaco editor
+  useEffect(() => {
+    if (!splitMountRef.current || !splitBuffer || reviewingProposal || conflictReview || gitDiffPreview) {
+      splitEditorRef.current?.dispose();
+      splitEditorRef.current = null;
+      return;
+    }
+    const ed = monaco.editor.create(splitMountRef.current, {
+      value: splitBuffer.content,
+      language: splitBuffer.language,
+      theme: monacoTheme,
+      automaticLayout: true,
+      minimap: { enabled: false },
+      fontSize,
+      tabSize,
+      readOnly: false,
+      fontFamily: "'Cascadia Code', 'JetBrains Mono', Consolas, monospace"
+    });
+    splitEditorRef.current = ed;
+    const sub = ed.onDidChangeModelContent(() => {
+      onChangeBuffer(splitBuffer.relativePath, ed.getValue());
+    });
+    return () => {
+      sub.dispose();
+      ed.dispose();
+      splitEditorRef.current = null;
+    };
+  }, [splitBuffer?.relativePath, Boolean(reviewingProposal), Boolean(conflictReview), Boolean(gitDiffPreview)]);
+
+  // Mount Monaco DiffEditor for Patch Proposal review
+  useEffect(() => {
+    if (!reviewingProposal || !diffMountRef.current) {
+      diffEditorRef.current?.dispose();
+      diffEditorRef.current = null;
+      return;
+    }
+    const file = reviewingProposal.files[selectedProposalFileIdx];
+    if (!file) return;
+
+    const diffEd = monaco.editor.createDiffEditor(diffMountRef.current, {
+      theme: monacoTheme,
+      automaticLayout: true,
+      readOnly: true,
+      renderSideBySide: true,
+      fontSize
+    });
+    const origModel = monaco.editor.createModel(file.originalContent, undefined);
+    const modModel = monaco.editor.createModel(file.proposedContent, undefined);
+    diffEd.setModel({ original: origModel, modified: modModel });
+    diffEditorRef.current = diffEd;
+
+    return () => {
+      diffEd.dispose();
+      origModel.dispose();
+      modModel.dispose();
+      diffEditorRef.current = null;
+    };
+  }, [reviewingProposal?.id, selectedProposalFileIdx, monacoTheme, fontSize]);
+
+  const toggleHunk = (relativePath: string, hunkId: string) => {
+    setHunkAcceptance((prev) => {
+      const next = { ...prev };
+      const set = new Set(next[relativePath] ?? []);
+      if (set.has(hunkId)) set.delete(hunkId);
+      else set.add(hunkId);
+      next[relativePath] = set;
+      return next;
+    });
+  };
+
+  return (
+    <section className="hw-glass-pane hw-editor-pane" aria-label="Editor workbench">
+      {/* Tabs & Editor Toolbar */}
+      <div className="hw-tabs-bar" role="tablist" aria-label="Open files">
+        {buffers.map((b) => {
+          const isActive = b.relativePath === activePath && !reviewingProposal && !conflictReview && !gitDiffPreview;
+          return (
+            <div
+              key={b.relativePath}
+              role="tab"
+              aria-selected={isActive}
+              className={`hw-tab ${isActive ? 'active' : ''}`}
+              onClick={() => {
+                onCloseReview();
+                onCloseGitDiff();
+                onSelectTab(b.relativePath);
+              }}
+              data-testid={`editor-tab-${b.relativePath}`}
+            >
+              <span>{b.relativePath.split('/').pop()}</span>
+              {b.isDirty && <span className="hw-dirty-dot" title="Unsaved changes" />}
+              {b.externalChangeDetected && (
+                <span className="hw-badge hw-badge-warn" style={{ padding: '0 4px', fontSize: 10 }}>
+                  Disk Changed
+                </span>
+              )}
+              <button
+                type="button"
+                className="hw-btn hw-btn-ghost hw-btn-icon"
+                style={{ width: 16, height: 16 }}
+                aria-label={`Close ${b.relativePath}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onCloseTab(b.relativePath);
+                }}
+              >
+                <X size={11} />
+              </button>
+            </div>
+          );
+        })}
+
+        {reviewingProposal && (
+          <div className="hw-tab active" data-testid="tab-patch-review">
+            <FileDiff size={13} />
+            <span>Patch Review ({reviewingProposal.files.length})</span>
+            <button type="button" className="hw-btn hw-btn-ghost hw-btn-icon" style={{ width: 16, height: 16 }} onClick={onCloseReview}>
+              <X size={11} />
+            </button>
+          </div>
+        )}
+
+        {gitDiffPreview && (
+          <div className="hw-tab active">
+            <FileDiff size={13} />
+            <span>{gitDiffPreview.title}</span>
+            <button type="button" className="hw-btn hw-btn-ghost hw-btn-icon" style={{ width: 16, height: 16 }} onClick={onCloseGitDiff}>
+              <X size={11} />
+            </button>
+          </div>
+        )}
+
+        <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 4 }}>
+          {activeBuffer && !reviewingProposal && !conflictReview && (
+            <>
+              <button
+                type="button"
+                className="hw-btn"
+                title="Go to Definition (F12)"
+                onClick={() => {
+                  const pos = editorRef.current?.getPosition();
+                  if (pos) onGoToDefinition(activeBuffer.relativePath, pos.lineNumber, pos.column);
+                }}
+                data-testid="btn-go-to-definition"
+              >
+                <Navigation size={12} /> Go to Def
+              </button>
+              <button
+                type="button"
+                className="hw-btn"
+                disabled={!activeBuffer.isDirty}
+                onClick={() => onSaveBuffer(activeBuffer.relativePath)}
+                data-testid="btn-save-file"
+              >
+                <Save size={12} /> Save
+              </button>
+              <button
+                type="button"
+                className="hw-btn hw-btn-icon"
+                title="Toggle Split Editor"
+                aria-label="Toggle split editor"
+                onClick={onToggleSplit}
+                data-testid="btn-split-editor"
+              >
+                <Columns2 size={13} />
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* External Disk Edit Conflict Banner */}
+      {activeBuffer?.externalChangeDetected && !reviewingProposal && !conflictReview && (
+        <div
+          className="hw-banner-warn"
+          style={{ margin: '8px 10px 0', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}
+          data-testid="external-conflict-banner"
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <AlertTriangle size={15} />
+            <span>
+              <strong>External Edit Conflict:</strong> {activeBuffer.relativePath} changed on disk while you have unsaved edits.
+            </span>
+          </div>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button type="button" className="hw-btn" onClick={() => onReloadFromDisk(activeBuffer.relativePath)}>
+              Reload Disk Version
+            </button>
+            <button type="button" className="hw-btn hw-btn-primary" onClick={() => onSaveBuffer(activeBuffer.relativePath, true)}>
+              Keep & Overwrite Disk
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Main Content Area: 3-Way Conflict Review | Patch Diff Review | Git Diff | Monaco Editor */}
+      {conflictReview ? (
+        <div className="hw-scroll" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 12 }} data-testid="three-way-conflict-view">
+          <div className="hw-banner-error" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <span>
+              <strong>3-Way Conflict Review ({conflictReview.mode === 'undo' ? 'Selective Undo' : 'Concurrent Edit'}):</strong>{' '}
+              The same lines were modified by you and Malvek. Review and edit the resolved file content below before applying.
+            </span>
+            <button
+              type="button"
+              className="hw-btn hw-btn-primary"
+              onClick={() =>
+                void onApplyConflictResolution(
+                  conflictReview.proposalId,
+                  conflictReview.files.map((f) => ({
+                    relativePath: f.relativePath,
+                    content: resolvedConflictDrafts[f.relativePath] ?? f.resolvedContent
+                  })),
+                  conflictReview.mode === 'undo' ? 'undone' : 'applied'
+                )
+              }
+              data-testid="btn-apply-conflict-resolution"
+            >
+              <Check size={13} /> Apply Resolved Files
+            </button>
+          </div>
+
+          {conflictReview.files.map((f) => (
+            <div key={f.relativePath} className="hw-card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ fontWeight: 600 }}>{f.relativePath}</div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <div>
+                  <div style={{ fontSize: 11, color: 'var(--hw-text-secondary)', marginBottom: 4 }}>Current (Your Buffer)</div>
+                  <pre className="hw-mono" style={{ fontSize: 11.5, margin: 0, padding: 8, background: 'var(--hw-editor-surface)', borderRadius: 8, overflow: 'auto', maxHeight: 160 }}>
+                    {f.currentContent}
+                  </pre>
+                </div>
+                <div>
+                  <div style={{ fontSize: 11, color: 'var(--hw-text-secondary)', marginBottom: 4 }}>
+                    {conflictReview.mode === 'undo' ? 'Original Before Agent' : 'Incoming Agent Patch'}
+                  </div>
+                  <pre className="hw-mono" style={{ fontSize: 11.5, margin: 0, padding: 8, background: 'var(--hw-editor-surface)', borderRadius: 8, overflow: 'auto', maxHeight: 160 }}>
+                    {f.incomingContent}
+                  </pre>
+                </div>
+              </div>
+              <div>
+                <div style={{ fontSize: 11, color: 'var(--hw-text-secondary)', marginBottom: 4 }}>Resolved Output (Editable)</div>
+                <textarea
+                  className="hw-textarea hw-mono"
+                  rows={8}
+                  value={resolvedConflictDrafts[f.relativePath] ?? f.resolvedContent}
+                  onChange={(e) => setResolvedConflictDrafts((prev) => ({ ...prev, [f.relativePath]: e.target.value }))}
+                />
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : reviewingProposal ? (
+        <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              padding: '8px 12px',
+              borderBottom: '1px solid var(--hw-border)',
+              gap: 8,
+              flexWrap: 'wrap'
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span className="hw-badge hw-badge-accent">{reviewingProposal.status}</span>
+              <span style={{ fontWeight: 600 }}>{reviewingProposal.summary}</span>
+            </div>
+            <div style={{ display: 'flex', gap: 6 }}>
+              {reviewingProposal.status === 'pending' || reviewingProposal.status === 'conflict' ? (
+                <>
+                  <button
+                    type="button"
+                    className="hw-btn hw-btn-primary"
+                    onClick={() => {
+                      const accepted: Record<string, string[]> = {};
+                      for (const [rel, set] of Object.entries(hunkAcceptance)) {
+                        accepted[rel] = [...set];
+                      }
+                      void onApplyProposal(reviewingProposal.id, accepted);
+                    }}
+                    data-testid="btn-apply-patch"
+                  >
+                    <Check size={13} /> Apply Selected Hunks
+                  </button>
+                  <button
+                    type="button"
+                    className="hw-btn hw-btn-danger"
+                    onClick={() => void onRejectProposal(reviewingProposal.id)}
+                    data-testid="btn-reject-patch"
+                  >
+                    <X size={13} /> Reject
+                  </button>
+                </>
+              ) : reviewingProposal.status === 'applied' || reviewingProposal.status === 'partially_applied' ? (
+                <button
+                  type="button"
+                  className="hw-btn"
+                  onClick={() => void onUndoProposal(reviewingProposal.id)}
+                  data-testid="btn-undo-patch"
+                >
+                  <RotateCcw size={13} /> Undo Agent Patch
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', gap: 6, padding: '6px 12px', borderBottom: '1px solid var(--hw-border)', overflowX: 'auto' }}>
+            {reviewingProposal.files.map((f, idx) => (
+              <button
+                key={f.relativePath}
+                type="button"
+                className={`hw-tab ${idx === selectedProposalFileIdx ? 'active' : ''}`}
+                onClick={() => setSelectedProposalFileIdx(idx)}
+              >
+                <span>{f.relativePath}</span>
+                <span className="hw-badge">{f.hunks.length} hunk{f.hunks.length === 1 ? '' : 's'}</span>
+              </button>
+            ))}
+          </div>
+
+          {/* Hunk selector strip */}
+          {reviewingProposal.files[selectedProposalFileIdx] && (
+            <div style={{ display: 'flex', gap: 8, padding: '6px 12px', borderBottom: '1px solid var(--hw-border)', flexWrap: 'wrap', alignItems: 'center' }}>
+              <span style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)' }}>Hunks:</span>
+              {reviewingProposal.files[selectedProposalFileIdx]!.hunks.map((h, i) => {
+                const rel = reviewingProposal.files[selectedProposalFileIdx]!.relativePath;
+                const checked = hunkAcceptance[rel]?.has(h.id) ?? true;
+                return (
+                  <label key={h.id} className="hw-badge" style={{ cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleHunk(rel, h.id)}
+                    />
+                    Hunk #{i + 1} (L{h.oldStart}→L{h.newStart})
+                  </label>
+                );
+              })}
+            </div>
+          )}
+
+          <div ref={diffMountRef} style={{ flex: 1, minHeight: 0 }} />
+        </div>
+      ) : gitDiffPreview ? (
+        <div className="hw-scroll" style={{ padding: 12 }}>
+          <pre className="hw-mono" style={{ margin: 0, fontSize: 12, lineHeight: 1.5, whiteSpace: 'pre-wrap' }}>
+            {gitDiffPreview.diff || '(No diff output)'}
+          </pre>
+        </div>
+      ) : !activeBuffer ? (
+        <div
+          style={{
+            flex: 1,
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 10,
+            color: 'var(--hw-text-secondary)',
+            padding: 24,
+            textAlign: 'center'
+          }}
+        >
+          <div style={{ fontSize: 18, fontWeight: 650, color: 'var(--hw-text-primary)' }}>Ready to build</div>
+          <div style={{ maxWidth: 420, lineHeight: 1.55 }}>
+            Open a file from the Explorer on the left, press <kbd>Ctrl+Shift+P</kbd> for the Command Palette, or select a function and ask Malvek on the right.
+          </div>
+        </div>
+      ) : (
+        <div style={{ flex: 1, minHeight: 0, display: 'flex', background: 'var(--hw-editor-surface)' }}>
+          <div ref={primaryMountRef} style={{ flex: 1, minWidth: 0, height: '100%' }} data-testid="monaco-editor-primary" />
+          {splitBuffer && (
+            <div
+              style={{
+                flex: 1,
+                minWidth: 0,
+                height: '100%',
+                borderLeft: '1px solid var(--hw-border)',
+                display: 'flex',
+                flexDirection: 'column'
+              }}
+            >
+              <div style={{ padding: '4px 10px', fontSize: 11.5, color: 'var(--hw-text-secondary)', borderBottom: '1px solid var(--hw-border)' }}>
+                Split: {splitBuffer.relativePath}
+              </div>
+              <div ref={splitMountRef} style={{ flex: 1, minHeight: 0 }} />
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+};

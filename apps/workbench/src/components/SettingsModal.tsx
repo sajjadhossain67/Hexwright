@@ -1,0 +1,1023 @@
+import React, { useEffect, useState } from 'react';
+import {
+  CheckCircle2,
+  Cpu,
+  Download,
+  FolderOpen,
+  KeyRound,
+  Moon,
+  Play,
+  Plus,
+  RefreshCw,
+  Shield,
+  Square,
+  Sun,
+  Trash2,
+  X
+} from 'lucide-react';
+import {
+  AppPreferences,
+  ConnectionTestResult,
+  LocalRuntimeStatus,
+  NamedTask,
+  ProviderProfile,
+  ProviderProtocol,
+  WorkspaceSettings
+} from '@hexwright/contracts';
+import { ipc } from '../lib/ipc';
+
+interface SettingsModalProps {
+  open: boolean;
+  initialTab?: 'models' | 'local' | 'workspace' | 'appearance';
+  preferences: AppPreferences;
+  vaultBackend: string;
+  isolationNote: string;
+  profiles: ProviderProfile[];
+  workspace: WorkspaceSettings | null;
+  localRuntimeStatus: LocalRuntimeStatus | null;
+  onClose: () => void;
+  onUpdatePreferences: (patch: Partial<AppPreferences>) => Promise<void>;
+  onRefreshProviders: () => Promise<void>;
+  onUpdateWorkspace: (patch: Partial<WorkspaceSettings>) => Promise<void>;
+  onDeleteWorkspaceHistory: () => Promise<void>;
+}
+
+export const SettingsModal: React.FC<SettingsModalProps> = ({
+  open,
+  initialTab = 'models',
+  preferences,
+  vaultBackend,
+  isolationNote,
+  profiles,
+  workspace,
+  localRuntimeStatus,
+  onClose,
+  onUpdatePreferences,
+  onRefreshProviders,
+  onUpdateWorkspace,
+  onDeleteWorkspaceHistory
+}) => {
+  const [tab, setTab] = useState<'models' | 'local' | 'workspace' | 'appearance'>(initialTab);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [displayName, setDisplayName] = useState('');
+  const [protocol, setProtocol] = useState<ProviderProtocol>('openai-compatible');
+  const [baseUrl, setBaseUrl] = useState('https://api.openai.com/v1');
+  const [modelId, setModelId] = useState('');
+  const [apiKey, setApiKey] = useState('');
+  const [headers, setHeaders] = useState<Array<{ name: string; value: string; isSecret: boolean }>>([]);
+  const [capStreaming, setCapStreaming] = useState(true);
+  const [capToolCalls, setCapToolCalls] = useState(true);
+  const [capModelListing, setCapModelListing] = useState(true);
+  const [capUsage, setCapUsage] = useState(true);
+  const [capContextSize, setCapContextSize] = useState(32768);
+
+  // Local GGUF profile fields
+  const [ggufRuntimePath, setGgufRuntimePath] = useState('');
+  const [ggufModelPath, setGgufModelPath] = useState('');
+  const [ggufContextSize, setGgufContextSize] = useState(8192);
+  const [ggufPreferGpu, setGgufPreferGpu] = useState(true);
+  const [ggufGpuLayers, setGgufGpuLayers] = useState(99);
+  const [ggufThreads, setGgufThreads] = useState(4);
+  const [detectedAssets, setDetectedAssets] = useState<{ runtimeBinaries: string[]; ggufFiles: string[] }>({
+    runtimeBinaries: [],
+    ggufFiles: []
+  });
+
+  const [testResult, setTestResult] = useState<ConnectionTestResult | null>(null);
+  const [testingId, setTestingId] = useState<string | null>(null);
+  const [discoveredModels, setDiscoveredModels] = useState<string[]>([]);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+
+  // Workspace tasks editor
+  const [newTaskName, setNewTaskName] = useState('test');
+  const [newTaskCmd, setNewTaskCmd] = useState('npm');
+  const [newTaskArgs, setNewTaskArgs] = useState('test');
+  const [newTaskAuto, setNewTaskAuto] = useState(true);
+  const [instructionsDraft, setInstructionsDraft] = useState('');
+
+  useEffect(() => {
+    if (open) {
+      setTab(initialTab);
+      setInstructionsDraft(workspace?.instructions ?? '');
+      void ipc.detectLocalAssets().then(setDetectedAssets).catch(() => {});
+    }
+  }, [open, initialTab, workspace?.id]);
+
+  if (!open) return null;
+
+  const loadProfileIntoForm = (p: ProviderProfile) => {
+    setEditingId(p.id);
+    setDisplayName(p.displayName);
+    setProtocol(p.protocol);
+    setBaseUrl(p.baseUrl);
+    setModelId(p.modelId);
+    setApiKey('');
+    setHeaders(p.headers.map((h) => ({ name: h.name, value: h.value ?? '', isSecret: h.isSecret })));
+    setCapStreaming(p.capabilities.streaming);
+    setCapToolCalls(p.capabilities.toolCalls);
+    setCapModelListing(p.capabilities.modelListing);
+    setCapUsage(p.capabilities.usageReporting);
+    setCapContextSize(p.capabilities.contextSize);
+    if (p.localGguf) {
+      setGgufRuntimePath(p.localGguf.runtimeBinaryPath);
+      setGgufModelPath(p.localGguf.modelFilePath);
+      setGgufContextSize(p.localGguf.contextSize);
+      setGgufPreferGpu(p.localGguf.preferGpu);
+      setGgufGpuLayers(p.localGguf.gpuLayers);
+      setGgufThreads(p.localGguf.threads);
+    }
+    setTestResult(null);
+    setStatusMessage(null);
+  };
+
+  const resetForm = (nextProtocol: ProviderProtocol = 'openai-compatible') => {
+    setEditingId(null);
+    setProtocol(nextProtocol);
+    setDisplayName(
+      nextProtocol === 'local-gguf'
+        ? 'Local GGUF Model'
+        : nextProtocol === 'local-server'
+          ? 'Local Model Server'
+          : nextProtocol === 'anthropic-messages'
+            ? 'Anthropic Claude'
+            : ''
+    );
+    setBaseUrl(
+      nextProtocol === 'local-server'
+        ? 'http://127.0.0.1:11434/v1'
+        : nextProtocol === 'anthropic-messages'
+          ? 'https://api.anthropic.com/v1'
+          : nextProtocol === 'local-gguf'
+            ? ''
+            : 'https://api.openai.com/v1'
+    );
+    setModelId('');
+    setApiKey('');
+    setHeaders([]);
+    setCapStreaming(true);
+    setCapToolCalls(true);
+    setCapModelListing(nextProtocol !== 'custom-example');
+    setCapUsage(true);
+    setCapContextSize(nextProtocol === 'local-gguf' ? 8192 : 32768);
+    if (nextProtocol === 'local-gguf') {
+      if (!ggufRuntimePath && detectedAssets.runtimeBinaries[0]) setGgufRuntimePath(detectedAssets.runtimeBinaries[0]);
+      if (!ggufModelPath && detectedAssets.ggufFiles[0]) {
+        setGgufModelPath(detectedAssets.ggufFiles[0]);
+        setModelId(detectedAssets.ggufFiles[0].split(/[\\/]/).pop() ?? 'local-gguf');
+      }
+    }
+    setTestResult(null);
+    setStatusMessage(null);
+  };
+
+  const handleSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setStatusMessage(null);
+    try {
+      const saved = await ipc.saveProvider({
+        id: editingId ?? undefined,
+        displayName: displayName.trim() || modelId.trim() || 'Model Profile',
+        protocol,
+        baseUrl: baseUrl.trim(),
+        modelId: modelId.trim(),
+        apiKey: apiKey.trim() || undefined,
+        headers: headers
+          .filter((h) => h.name.trim().length > 0)
+          .map((h) => ({ name: h.name.trim(), value: h.value, isSecret: h.isSecret })),
+        capabilities: {
+          streaming: capStreaming,
+          toolCalls: capToolCalls,
+          modelListing: capModelListing,
+          usageReporting: capUsage,
+          contextSize: protocol === 'local-gguf' ? ggufContextSize : capContextSize
+        },
+        isLocal: protocol === 'local-server' || protocol === 'local-gguf',
+        localGguf:
+          protocol === 'local-gguf'
+            ? {
+                runtimeBinaryPath: ggufRuntimePath.trim(),
+                modelFilePath: ggufModelPath.trim(),
+                contextSize: ggufContextSize,
+                preferGpu: ggufPreferGpu,
+                gpuLayers: ggufGpuLayers,
+                threads: ggufThreads,
+                port: 0
+              }
+            : undefined
+      });
+      await onRefreshProviders();
+      loadProfileIntoForm(saved);
+      setStatusMessage(`Saved profile "${saved.displayName}" (${vaultBackend} vault).`);
+    } catch (err) {
+      setStatusMessage(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleTestProfile = async (profileId: string) => {
+    setTestingId(profileId);
+    setTestResult(null);
+    try {
+      const res = await ipc.testProvider(profileId);
+      setTestResult(res);
+      if (res.discoveredModels && res.discoveredModels.length > 0) {
+        setDiscoveredModels(res.discoveredModels.map((m) => m.id));
+      }
+    } catch (err) {
+      setTestResult({
+        ok: false,
+        latencyMs: 0,
+        listingSupported: false,
+        error: { code: 'INTERNAL_ERROR', message: err instanceof Error ? err.message : String(err), retryable: false }
+      });
+    } finally {
+      setTestingId(null);
+    }
+  };
+
+  const handleDiscoverModels = async (profileId: string) => {
+    const res = await ipc.listProviderModels(profileId);
+    setDiscoveredModels(res.models.map((m) => m.id));
+    setStatusMessage(
+      res.supported
+        ? `Discovered ${res.models.length} model(s).`
+        : res.warning ?? 'Endpoint does not expose a model list; enter model ID manually.'
+    );
+  };
+
+  const handleExportSettings = async () => {
+    const data = await ipc.exportSettings();
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'hexwright-settings-redacted.json';
+    a.click();
+    URL.revokeObjectURL(url);
+    setStatusMessage('Exported settings JSON with all API keys and secret headers stripped.');
+  };
+
+  const handleAddTask = async () => {
+    if (!workspace || !newTaskName.trim() || !newTaskCmd.trim()) return;
+    const task: NamedTask = {
+      id: `task_${Date.now()}`,
+      name: newTaskName.trim(),
+      command: newTaskCmd.trim(),
+      args: newTaskArgs
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean),
+      cwd: '.',
+      allowNetwork: false,
+      autoApprove: newTaskAuto
+    };
+    await onUpdateWorkspace({ allowedTasks: [...workspace.allowedTasks, task] });
+    setNewTaskName('');
+    setNewTaskCmd('');
+    setNewTaskArgs('');
+  };
+
+  const ggufProfiles = profiles.filter((p) => p.protocol === 'local-gguf');
+
+  return (
+    <div className="hw-modal-backdrop" onClick={onClose} role="dialog" aria-modal="true" aria-label="Settings">
+      <div className="hw-modal" onClick={(e) => e.stopPropagation()} data-testid="settings-modal">
+        {/* Header */}
+        <div className="hw-pane-header" style={{ padding: '12px 16px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+            <span style={{ fontWeight: 700, fontSize: 15 }}>Settings</span>
+            <div className="hw-pill-segment" role="tablist">
+              <button type="button" className={tab === 'models' ? 'active' : ''} onClick={() => setTab('models')} data-testid="settings-tab-models">
+                Models & Providers
+              </button>
+              <button type="button" className={tab === 'local' ? 'active' : ''} onClick={() => setTab('local')} data-testid="settings-tab-local">
+                Local GGUF Runtime
+              </button>
+              <button type="button" className={tab === 'workspace' ? 'active' : ''} onClick={() => setTab('workspace')} data-testid="settings-tab-workspace">
+                Workspace & Permissions
+              </button>
+              <button type="button" className={tab === 'appearance' ? 'active' : ''} onClick={() => setTab('appearance')} data-testid="settings-tab-appearance">
+                Appearance & General
+              </button>
+            </div>
+          </div>
+          <button type="button" className="hw-btn hw-btn-ghost hw-btn-icon" aria-label="Close settings" onClick={onClose} data-testid="btn-close-settings">
+            <X size={16} />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="hw-scroll" style={{ padding: 16 }}>
+          {tab === 'models' && (
+            <div style={{ display: 'grid', gridTemplateColumns: '260px 1fr', gap: 16 }}>
+              {/* Profile List */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button type="button" className="hw-btn hw-btn-primary" style={{ flex: 1 }} onClick={() => resetForm('openai-compatible')} data-testid="btn-add-provider">
+                    <Plus size={13} /> New Profile
+                  </button>
+                  <button type="button" className="hw-btn" onClick={() => resetForm('local-gguf')}>
+                    + GGUF
+                  </button>
+                </div>
+
+                {profiles.length === 0 ? (
+                  <div className="hw-card" style={{ color: 'var(--hw-text-muted)' }}>
+                    No providers added yet. Add any OpenAI-compatible endpoint, Anthropic API, local server, or local GGUF file.
+                  </div>
+                ) : (
+                  profiles.map((p) => (
+                    <div
+                      key={p.id}
+                      className="hw-card"
+                      style={{
+                        cursor: 'pointer',
+                        borderColor: editingId === p.id ? 'var(--hw-accent-bright)' : undefined
+                      }}
+                      onClick={() => loadProfileIntoForm(p)}
+                      data-testid={`provider-item-${p.id}`}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
+                        <strong style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.displayName}</strong>
+                        <span className={`hw-badge ${p.isLocal ? 'hw-badge-local' : 'hw-badge-hosted'}`}>
+                          {p.isLocal ? 'Local' : 'Hosted'}
+                        </span>
+                      </div>
+                      <div className="hw-mono" style={{ fontSize: 11, color: 'var(--hw-text-secondary)', marginTop: 4 }}>
+                        {p.protocol} · {p.modelId}
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
+                        <button
+                          type="button"
+                          className="hw-btn"
+                          style={{ height: 24, fontSize: 11 }}
+                          disabled={testingId === p.id}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleTestProfile(p.id);
+                          }}
+                          data-testid={`btn-test-provider-${p.id}`}
+                        >
+                          {testingId === p.id ? 'Testing...' : 'Test'}
+                        </button>
+                        <button
+                          type="button"
+                          className="hw-btn hw-btn-danger"
+                          style={{ height: 24, fontSize: 11 }}
+                          onClick={async (e) => {
+                            e.stopPropagation();
+                            await ipc.deleteProvider(p.id);
+                            await onRefreshProviders();
+                            if (editingId === p.id) resetForm();
+                          }}
+                        >
+                          <Trash2 size={11} />
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              {/* Profile Form */}
+              <form onSubmit={handleSaveProfile} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                  <label>
+                    <div style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)', marginBottom: 4 }}>Display Name</div>
+                    <input
+                      className="hw-input"
+                      required
+                      placeholder="e.g. OpenRouter / Local Qwen3"
+                      value={displayName}
+                      onChange={(e) => setDisplayName(e.target.value)}
+                      data-testid="input-provider-name"
+                    />
+                  </label>
+                  <label>
+                    <div style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)', marginBottom: 4 }}>Wire Protocol Adapter</div>
+                    <select
+                      className="hw-select"
+                      value={protocol}
+                      onChange={(e) => setProtocol(e.target.value as ProviderProtocol)}
+                      data-testid="select-provider-protocol"
+                    >
+                      <option value="openai-compatible">OpenAI-Compatible Chat Completions</option>
+                      <option value="anthropic-messages">Anthropic Messages API</option>
+                      <option value="local-server">Running Local Server (Ollama / LM Studio / llama.cpp)</option>
+                      <option value="local-gguf">Managed Local GGUF File (llama.cpp)</option>
+                      <option value="custom-example">Custom Wire Protocol (Example Adapter)</option>
+                    </select>
+                  </label>
+                </div>
+
+                {protocol !== 'local-gguf' ? (
+                  <label>
+                    <div style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)', marginBottom: 4 }}>
+                      Base URL (custom URL prefixes preserved)
+                    </div>
+                    <input
+                      className="hw-input hw-mono"
+                      placeholder="https://api.example.com/custom/v1"
+                      value={baseUrl}
+                      onChange={(e) => setBaseUrl(e.target.value)}
+                      data-testid="input-provider-baseurl"
+                    />
+                  </label>
+                ) : (
+                  <div className="hw-card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <div style={{ fontWeight: 600 }}>Local GGUF Runtime & Weights</div>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <input
+                        className="hw-input hw-mono"
+                        placeholder="Path to llama-server.exe"
+                        value={ggufRuntimePath}
+                        onChange={(e) => setGgufRuntimePath(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="hw-btn"
+                        onClick={async () => {
+                          const f = await ipc.selectFile();
+                          if (f) setGgufRuntimePath(f);
+                        }}
+                      >
+                        <FolderOpen size={12} />
+                      </button>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <input
+                        className="hw-input hw-mono"
+                        placeholder="Path to compatible .gguf weights"
+                        value={ggufModelPath}
+                        onChange={(e) => {
+                          setGgufModelPath(e.target.value);
+                          if (!modelId) setModelId(e.target.value.split(/[\\/]/).pop() ?? 'local-gguf');
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="hw-btn"
+                        onClick={async () => {
+                          const f = await ipc.selectFile();
+                          if (f) {
+                            setGgufModelPath(f);
+                            setModelId(f.split(/[\\/]/).pop() ?? 'local-gguf');
+                          }
+                        }}
+                      >
+                        <FolderOpen size={12} />
+                      </button>
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
+                      <label>
+                        <div style={{ fontSize: 11, color: 'var(--hw-text-secondary)' }}>Context Size</div>
+                        <input
+                          type="number"
+                          className="hw-input"
+                          value={ggufContextSize}
+                          onChange={(e) => setGgufContextSize(Number(e.target.value))}
+                        />
+                      </label>
+                      <label>
+                        <div style={{ fontSize: 11, color: 'var(--hw-text-secondary)' }}>GPU Layers (-ngl)</div>
+                        <input
+                          type="number"
+                          className="hw-input"
+                          value={ggufGpuLayers}
+                          onChange={(e) => setGgufGpuLayers(Number(e.target.value))}
+                        />
+                      </label>
+                      <label>
+                        <div style={{ fontSize: 11, color: 'var(--hw-text-secondary)' }}>CPU Threads</div>
+                        <input
+                          type="number"
+                          className="hw-input"
+                          value={ggufThreads}
+                          onChange={(e) => setGgufThreads(Number(e.target.value))}
+                        />
+                      </label>
+                    </div>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <input type="checkbox" checked={ggufPreferGpu} onChange={(e) => setGgufPreferGpu(e.target.checked)} />
+                      Prefer GPU acceleration (automatic CPU fallback on VRAM error)
+                    </label>
+                  </div>
+                )}
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 8, alignItems: 'end' }}>
+                  <label>
+                    <div style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)', marginBottom: 4 }}>
+                      Model ID (manual entry always supported)
+                    </div>
+                    <input
+                      className="hw-input hw-mono"
+                      required
+                      placeholder="e.g. gpt-4.1 / claude-sonnet-4-5 / qwen3:4b"
+                      value={modelId}
+                      onChange={(e) => setModelId(e.target.value)}
+                      data-testid="input-provider-model"
+                    />
+                  </label>
+                  {editingId && protocol !== 'local-gguf' && (
+                    <button type="button" className="hw-btn" onClick={() => void handleDiscoverModels(editingId)}>
+                      <RefreshCw size={12} /> Discover
+                    </button>
+                  )}
+                </div>
+
+                {discoveredModels.length > 0 && (
+                  <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                    {discoveredModels.slice(0, 12).map((m) => (
+                      <button key={m} type="button" className="hw-badge" style={{ cursor: 'pointer' }} onClick={() => setModelId(m)}>
+                        {m}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {protocol !== 'local-gguf' && (
+                  <label>
+                    <div style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)', marginBottom: 4 }}>
+                      <KeyRound size={11} style={{ marginRight: 4 }} />
+                      API Key (optional for local servers · stored in {vaultBackend})
+                    </div>
+                    <input
+                      type="password"
+                      className="hw-input hw-mono"
+                      placeholder={editingId ? 'Leave blank to keep stored key' : 'sk-...'}
+                      value={apiKey}
+                      onChange={(e) => setApiKey(e.target.value)}
+                      data-testid="input-provider-apikey"
+                    />
+                  </label>
+                )}
+
+                {/* Custom Headers */}
+                <div>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
+                    <span style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)' }}>Custom Headers</span>
+                    <button
+                      type="button"
+                      className="hw-btn"
+                      style={{ height: 22, fontSize: 11 }}
+                      onClick={() => setHeaders((prev) => [...prev, { name: '', value: '', isSecret: false }])}
+                    >
+                      + Header
+                    </button>
+                  </div>
+                  {headers.map((h, i) => (
+                    <div key={i} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr auto auto', gap: 6, marginBottom: 4 }}>
+                      <input
+                        className="hw-input hw-mono"
+                        placeholder="Header-Name"
+                        value={h.name}
+                        onChange={(e) =>
+                          setHeaders((prev) => prev.map((x, idx) => (idx === i ? { ...x, name: e.target.value } : x)))
+                        }
+                      />
+                      <input
+                        type={h.isSecret ? 'password' : 'text'}
+                        className="hw-input hw-mono"
+                        placeholder={h.isSecret ? 'Secret value' : 'Value'}
+                        value={h.value}
+                        onChange={(e) =>
+                          setHeaders((prev) => prev.map((x, idx) => (idx === i ? { ...x, value: e.target.value } : x)))
+                        }
+                      />
+                      <label className="hw-badge">
+                        <input
+                          type="checkbox"
+                          checked={h.isSecret}
+                          onChange={(e) =>
+                            setHeaders((prev) => prev.map((x, idx) => (idx === i ? { ...x, isSecret: e.target.checked } : x)))
+                          }
+                        />
+                        Secret
+                      </label>
+                      <button
+                        type="button"
+                        className="hw-btn hw-btn-icon"
+                        onClick={() => setHeaders((prev) => prev.filter((_, idx) => idx !== i))}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Independent Capability Flags */}
+                <div className="hw-card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ fontWeight: 600, fontSize: 12 }}>Declared Capabilities</div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12 }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                      <input type="checkbox" checked={capStreaming} onChange={(e) => setCapStreaming(e.target.checked)} />
+                      Streaming
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                      <input type="checkbox" checked={capToolCalls} onChange={(e) => setCapToolCalls(e.target.checked)} />
+                      Native Tool Calls
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                      <input type="checkbox" checked={capModelListing} onChange={(e) => setCapModelListing(e.target.checked)} />
+                      Model Listing
+                    </label>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                      <input type="checkbox" checked={capUsage} onChange={(e) => setCapUsage(e.target.checked)} />
+                      Usage Reporting
+                    </label>
+                  </div>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <span style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)' }}>Context Window (tokens):</span>
+                    <input
+                      type="number"
+                      className="hw-input"
+                      style={{ width: 120 }}
+                      value={capContextSize}
+                      onChange={(e) => setCapContextSize(Number(e.target.value))}
+                    />
+                  </label>
+                </div>
+
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button type="submit" className="hw-btn hw-btn-primary" data-testid="btn-save-provider">
+                    Save Provider Profile
+                  </button>
+                  {editingId && (
+                    <button
+                      type="button"
+                      className="hw-btn"
+                      disabled={testingId === editingId}
+                      onClick={() => void handleTestProfile(editingId)}
+                      data-testid="btn-test-selected-provider"
+                    >
+                      {testingId === editingId ? 'Sending Synthetic Probe...' : 'Test Connection'}
+                    </button>
+                  )}
+                </div>
+
+                {statusMessage && (
+                  <div className={statusMessage.startsWith('Error:') ? 'hw-banner-error' : 'hw-card'}>
+                    {statusMessage}
+                  </div>
+                )}
+
+                {testResult && (
+                  <div className={testResult.ok ? 'hw-card' : 'hw-banner-error'} data-testid="provider-test-result">
+                    {testResult.ok ? (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--hw-success)', fontWeight: 600 }}>
+                          <CheckCircle2 size={14} /> Connection verified ({testResult.latencyMs}ms)
+                        </div>
+                        <div>Model reply: {testResult.sampleText}</div>
+                        <div style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)' }}>
+                          Usage: {testResult.usage?.known ? `${testResult.usage.totalTokens} tokens` : 'Unknown'} · Model listing:{' '}
+                          {testResult.listingSupported ? 'Supported' : 'Not supported (manual ID ready)'}
+                        </div>
+                      </div>
+                    ) : (
+                      <div>
+                        <strong>{testResult.error?.code}:</strong> {testResult.error?.message}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </form>
+            </div>
+          )}
+
+          {tab === 'local' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div className="hw-card">
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <Cpu size={16} style={{ color: 'var(--hw-accent-bright)' }} />
+                    <strong>Managed llama.cpp Runtime Status</strong>
+                    <span
+                      className={`hw-badge ${
+                        localRuntimeStatus?.state === 'ready'
+                          ? 'hw-badge-local'
+                          : localRuntimeStatus?.state === 'error'
+                            ? 'hw-badge-error'
+                            : 'hw-badge-accent'
+                      }`}
+                    >
+                      {(localRuntimeStatus?.state ?? 'stopped').toUpperCase()}
+                    </span>
+                    {localRuntimeStatus?.usingCpuFallback && <span className="hw-badge hw-badge-warn">CPU Fallback</span>}
+                  </div>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    {localRuntimeStatus && localRuntimeStatus.state !== 'stopped' && (
+                      <button type="button" className="hw-btn hw-btn-danger" onClick={() => void ipc.stopLocalRuntime()}>
+                        <Square size={12} /> Stop Runtime
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {localRuntimeStatus && localRuntimeStatus.state === 'loading' && (
+                  <div style={{ marginBottom: 8 }}>
+                    <div style={{ fontSize: 11.5, marginBottom: 4 }}>Loading GGUF weights: {localRuntimeStatus.progressPercent}%</div>
+                    <div style={{ height: 6, borderRadius: 99, background: 'var(--hw-glass-subtle)', overflow: 'hidden' }}>
+                      <div style={{ width: `${localRuntimeStatus.progressPercent}%`, height: '100%', background: 'var(--hw-accent-bright)' }} />
+                    </div>
+                  </div>
+                )}
+
+                {localRuntimeStatus?.lastError && <div className="hw-banner-error">{localRuntimeStatus.lastError}</div>}
+
+                {localRuntimeStatus?.endpointUrl && localRuntimeStatus.state === 'ready' && (
+                  <div className="hw-mono" style={{ fontSize: 12, color: 'var(--hw-success)' }}>
+                    Ready on loopback: {localRuntimeStatus.endpointUrl} (PID {localRuntimeStatus.pid})
+                  </div>
+                )}
+              </div>
+
+              <div className="hw-card">
+                <div style={{ fontWeight: 600, marginBottom: 8 }}>Detected Local Assets on This Machine</div>
+                <div style={{ fontSize: 12, color: 'var(--hw-text-secondary)', marginBottom: 6 }}>
+                  llama-server binaries: {detectedAssets.runtimeBinaries.length || 'None found automatically'}
+                </div>
+                {detectedAssets.runtimeBinaries.map((b) => (
+                  <div key={b} className="hw-mono" style={{ fontSize: 11, marginBottom: 2 }}>
+                    {b}
+                  </div>
+                ))}
+                <div style={{ fontSize: 12, color: 'var(--hw-text-secondary)', marginTop: 8, marginBottom: 6 }}>
+                  GGUF weights: {detectedAssets.ggufFiles.length || 'None found automatically'}
+                </div>
+                {detectedAssets.ggufFiles.map((g) => (
+                  <div key={g} className="hw-mono" style={{ fontSize: 11, marginBottom: 2 }}>
+                    {g}
+                  </div>
+                ))}
+              </div>
+
+              <div className="hw-card">
+                <div style={{ fontWeight: 600, marginBottom: 8 }}>Configured Local GGUF Profiles</div>
+                {ggufProfiles.length === 0 ? (
+                  <div style={{ color: 'var(--hw-text-muted)' }}>
+                    Create a profile with protocol "Managed Local GGUF File" in Models & Providers to launch weights directly.
+                  </div>
+                ) : (
+                  ggufProfiles.map((p) => (
+                    <div key={p.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '6px 0' }}>
+                      <div>
+                        <strong>{p.displayName}</strong>
+                        <div className="hw-mono" style={{ fontSize: 11, color: 'var(--hw-text-secondary)' }}>
+                          {p.localGguf?.modelFilePath}
+                        </div>
+                      </div>
+                      <button type="button" className="hw-btn hw-btn-primary" onClick={() => void ipc.startLocalRuntime(p.id)}>
+                        <Play size={12} /> Load Model
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              {localRuntimeStatus && localRuntimeStatus.logs.length > 0 && (
+                <div className="hw-card">
+                  <div style={{ fontWeight: 600, marginBottom: 6 }}>Runtime Logs</div>
+                  <pre className="hw-mono" style={{ margin: 0, maxHeight: 180, overflow: 'auto', fontSize: 11, whiteSpace: 'pre-wrap' }}>
+                    {localRuntimeStatus.logs.join('\n')}
+                  </pre>
+                </div>
+              )}
+            </div>
+          )}
+
+          {tab === 'workspace' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              {!workspace ? (
+                <div className="hw-card">Open a workspace folder to configure per-project settings and permissions.</div>
+              ) : (
+                <>
+                  <div className="hw-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <div style={{ fontWeight: 600 }}>Workspace: {workspace.name}</div>
+                    <div className="hw-mono" style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)' }}>
+                      {workspace.rootPath}
+                    </div>
+
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                      <label>
+                        <div style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)', marginBottom: 4 }}>Approval Policy</div>
+                        <select
+                          className="hw-select"
+                          value={workspace.approvalMode}
+                          onChange={(e) =>
+                            void onUpdateWorkspace({
+                              approvalMode: e.target.value as WorkspaceSettings['approvalMode']
+                            })
+                          }
+                          data-testid="select-workspace-approval"
+                        >
+                          <option value="read-only">Read-Only (no writes or tasks)</option>
+                          <option value="review-before-apply">Review Before Apply (default)</option>
+                          <option value="workspace-automation">Workspace Automation (permitted edits & tasks)</option>
+                        </select>
+                      </label>
+                      <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: 6 }}>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <input
+                            type="checkbox"
+                            checked={workspace.autoApproveEdits}
+                            onChange={(e) => void onUpdateWorkspace({ autoApproveEdits: e.target.checked })}
+                          />
+                          Auto-apply routine edits in Automation mode
+                        </label>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <input
+                            type="checkbox"
+                            checked={workspace.localOnly}
+                            onChange={(e) => void onUpdateWorkspace({ localOnly: e.target.checked })}
+                          />
+                          Keep this workspace local-only (require confirmation before hosted switch)
+                        </label>
+                      </div>
+                    </div>
+
+                    <label>
+                      <div style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)', marginBottom: 4 }}>Project Instructions for Malvek</div>
+                      <textarea
+                        className="hw-textarea"
+                        rows={3}
+                        value={instructionsDraft}
+                        onChange={(e) => setInstructionsDraft(e.target.value)}
+                        onBlur={() => void onUpdateWorkspace({ instructions: instructionsDraft })}
+                        placeholder="Architecture notes, conventions, test commands..."
+                      />
+                    </label>
+                  </div>
+
+                  <div className="hw-card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
+                      <Shield size={14} /> Configured Build & Test Tasks
+                    </div>
+                    <div style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)' }}>{isolationNote}</div>
+                    {workspace.allowedTasks.map((t) => (
+                      <div key={t.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '4px 0' }}>
+                        <span className="hw-mono" style={{ fontSize: 12 }}>
+                          <strong>{t.name}</strong>: {t.command} {t.args.join(' ')}{' '}
+                          {t.autoApprove ? <span className="hw-badge hw-badge-local">Auto-approved</span> : null}
+                        </span>
+                        <button
+                          type="button"
+                          className="hw-btn hw-btn-danger"
+                          style={{ height: 22, fontSize: 11 }}
+                          onClick={() =>
+                            void onUpdateWorkspace({
+                              allowedTasks: workspace.allowedTasks.filter((x) => x.id !== t.id)
+                            })
+                          }
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    ))}
+                    <div style={{ display: 'grid', gridTemplateColumns: '110px 110px 1fr auto auto', gap: 6, alignItems: 'center' }}>
+                      <input className="hw-input" placeholder="Task name" value={newTaskName} onChange={(e) => setNewTaskName(e.target.value)} />
+                      <input className="hw-input hw-mono" placeholder="npm" value={newTaskCmd} onChange={(e) => setNewTaskCmd(e.target.value)} />
+                      <input className="hw-input hw-mono" placeholder="test" value={newTaskArgs} onChange={(e) => setNewTaskArgs(e.target.value)} />
+                      <label className="hw-badge">
+                        <input type="checkbox" checked={newTaskAuto} onChange={(e) => setNewTaskAuto(e.target.checked)} />
+                        Auto
+                      </label>
+                      <button type="button" className="hw-btn hw-btn-primary" onClick={() => void handleAddTask()}>
+                        Add
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="hw-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                    <div>
+                      <strong>Workspace History Privacy</strong>
+                      <div style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)' }}>
+                        Delete all stored sessions, runs, proposals, and task outputs for this workspace.
+                      </div>
+                    </div>
+                    <button type="button" className="hw-btn hw-btn-danger" onClick={() => void onDeleteWorkspaceHistory()}>
+                      <Trash2 size={12} /> Delete Workspace History
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          {tab === 'appearance' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div className="hw-card">
+                <div style={{ fontWeight: 600, marginBottom: 10 }}>Liquid Glass Theme</div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+                  <button
+                    type="button"
+                    className="hw-card"
+                    style={{
+                      textAlign: 'left',
+                      cursor: 'pointer',
+                      borderColor: preferences.theme === 'glass-dark' ? 'var(--hw-accent-bright)' : undefined,
+                      background: 'linear-gradient(145deg, #161922, #0d0f14)',
+                      color: '#f1f3f7'
+                    }}
+                    onClick={() => void onUpdatePreferences({ theme: 'glass-dark' })}
+                    data-testid="theme-card-glass-dark"
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 650 }}>
+                      <Moon size={15} /> Liquid Glass Dark
+                    </div>
+                    <div style={{ fontSize: 11.5, opacity: 0.78, marginTop: 4 }}>
+                      Charcoal obsidian translucency, specular top bevels, and restrained oxblood accents.
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="hw-card"
+                    style={{
+                      textAlign: 'left',
+                      cursor: 'pointer',
+                      borderColor: preferences.theme === 'glass-light' ? 'var(--hw-accent-bright)' : undefined,
+                      background: 'linear-gradient(145deg, #ffffff, #e8edf5)',
+                      color: '#141821'
+                    }}
+                    onClick={() => void onUpdatePreferences({ theme: 'glass-light' })}
+                    data-testid="theme-card-glass-light"
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 650 }}>
+                      <Sun size={15} /> Liquid Glass Light
+                    </div>
+                    <div style={{ fontSize: 11.5, opacity: 0.78, marginTop: 4 }}>
+                      Frosted porcelain luminance, crisp dark ink legibility, and specular glass depth.
+                    </div>
+                  </button>
+                </div>
+
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16, marginTop: 12 }}>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <input
+                      type="checkbox"
+                      checked={preferences.highContrast}
+                      onChange={(e) => void onUpdatePreferences({ highContrast: e.target.checked })}
+                    />
+                    High Contrast Mode
+                  </label>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <input
+                      type="checkbox"
+                      checked={preferences.vimMode}
+                      onChange={(e) => void onUpdatePreferences({ vimMode: e.target.checked })}
+                    />
+                    Vim Modal Keybindings
+                  </label>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <input
+                      type="checkbox"
+                      checked={preferences.offlineMode}
+                      onChange={(e) => void onUpdatePreferences({ offlineMode: e.target.checked })}
+                      data-testid="toggle-offline-mode"
+                    />
+                    Strict Offline Mode (block non-local model requests)
+                  </label>
+                </div>
+              </div>
+
+              <div className="hw-card" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                <label>
+                  <div style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)', marginBottom: 4 }}>IDE Display Name</div>
+                  <input
+                    className="hw-input"
+                    value={preferences.branding.ideName}
+                    onChange={(e) =>
+                      void onUpdatePreferences({ branding: { ...preferences.branding, ideName: e.target.value || 'Hexwright' } })
+                    }
+                  />
+                </label>
+                <label>
+                  <div style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)', marginBottom: 4 }}>Agent Display Name</div>
+                  <input
+                    className="hw-input"
+                    value={preferences.branding.agentName}
+                    onChange={(e) =>
+                      void onUpdatePreferences({ branding: { ...preferences.branding, agentName: e.target.value || 'Malvek' } })
+                    }
+                  />
+                </label>
+              </div>
+
+              <div className="hw-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <div>
+                  <strong>Credential Vault & Safe Export</strong>
+                  <div style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)' }}>
+                    Active secret vault backend: <code>{vaultBackend}</code>. Exported settings never contain API keys or secret headers.
+                  </div>
+                </div>
+                <button type="button" className="hw-btn" onClick={() => void handleExportSettings()} data-testid="btn-export-settings">
+                  <Download size={13} /> Export Settings (Redacted)
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
