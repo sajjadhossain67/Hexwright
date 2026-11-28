@@ -9,7 +9,7 @@
 
 | Artifact / Command | Path / Command | Status |
 |---|---|---|
-| Windows NSIS Installer | `release/Hexwright-Setup-1.0.0-x64.exe` (100,560,163 bytes) | **Built & Verified** |
+| Windows NSIS Installer | `release/Hexwright-Setup-1.0.0-x64.exe` (100,560,343 bytes) | **Built & Verified** |
 | Packaged Desktop Executable | `release/win-unpacked/Hexwright.exe` (201,233,408 bytes) | **Launched & E2E Verified (0 console/page errors + verified standalone outside repo)** |
 | Malvek CLI Entry Point | `apps/cli/dist/index.js` (`malvek` / `npm run cli -- ...`) | **Built & Verified** |
 | Development Launch | `npm run build && npm run dev` | **Verified** |
@@ -25,7 +25,7 @@ Command executed:
 ```powershell
 npm run build:packages; npm test
 ```
-Observed result: **6 test files passed, 28 / 28 tests passed**, strict TypeScript compilation across all 8 workspace packages (`contracts`, `storage`, `providers`, `runtime`, `core`, `cli`, `workbench`, `desktop`) and Vite offline renderer bundle (2,688 modules, Monaco workers + xterm.js bundled locally with zero CDN calls) exited `0`.
+Observed result: **7 test files passed, 38 / 38 tests passed (including 10,400+ fuzz, security, concurrency & boundary cases across all 10 service layers in `tests/stress-10k.test.ts`, 63.23s)**, strict TypeScript compilation across all 8 workspace packages (`contracts`, `storage`, `providers`, `runtime`, `core`, `cli`, `workbench`, `desktop`) and Vite offline renderer bundle (2,688 modules, Monaco workers + xterm.js bundled locally with zero CDN calls) exited `0`.
 
 | Acceptance Area | Verification Check | Suite / Test | Observed Result |
 |---|---|---|---|
@@ -43,7 +43,8 @@ Observed result: **6 test files passed, 28 / 28 tests passed**, strict TypeScrip
 | **Repeatable Scheduled Jobs** | Durable SQLite scheduler with `skip` / `run-once` / `catch-up` missed-run policies and atomic `UNIQUE(job_id, occurrence_key)` deduplication across two concurrent `HexwrightBackend` instances | `tests/workflows.test.ts` | **PASS** (343ms) |
 | **Inline Tab Completion** | Buffer-version-bound inline completion cancels stale requests on rapid typing (`stale: true`, empty suggestion) and returns only the latest buffer version suggestion | `tests/workflows.test.ts` | **PASS** |
 | **Malvek CLI ↔ Desktop Shared Sessions** | Shared SQLite session resume between `malvek` CLI (`apps/cli`) and Desktop backend, SQLite session concurrency lock blocking overlapping mutations/commands, and conversation forking at an earlier turn | `tests/workflows.test.ts` | **PASS** (4,068ms) |
-| **Orders App Release Demonstration** | End-to-end two-page Orders app with existing uncommitted user edit: Playwright failure before fix → parallel Git worktree CSV export + read-only keyboard review → anchored comment steering Plan v2 → selective apply preserving uncommitted user edit → unit test `exit 0` → Playwright local preview filter (`paid`) + sort (`desc`) + CSV download assertion & screenshot → Walkthrough artifact → rewind preview & undo → `malvek resume` CLI confirmation | `tests/orders-release-demo.test.ts` | **PASS** (22,874ms) |
+| **Orders App Release Demonstration** | End-to-end two-page Orders app with existing uncommitted user edit: Playwright failure before fix → parallel Git worktree CSV export + read-only keyboard review → anchored comment steering Plan v2 → selective apply preserving uncommitted user edit → unit test `exit 0` → Playwright local preview filter (`paid`) + sort (`desc`) + CSV download assertion & screenshot → Walkthrough artifact → rewind preview & undo → `malvek resume` CLI confirmation | `tests/orders-release-demo.test.ts` | **PASS** (6,169ms) |
+| **10,000+ Multi-Service Fuzz & Stress Suite** | 10,400+ deterministic cases across all 10 service layers: path sandbox/null-bytes/dot-prefix files (1,000), URL/SSRF loopback/SSE chunking (1,000), universal text patch & `SEARCH/REPLACE` parser (1,000), PatchEngine surgical search-replace/3-way merge/conflicts/selective undo (1,000), credential vault & longest-first prefix-overlap redaction (1,000), Zod IPC & contract validation (1,400), ContextAssembler budget/pinning/exclusions (1,000), SQLite CRUD/dual-instance scheduler dedup/CLI-Desktop session locks (1,000), regex search & TypeScript LanguageRuntime fuzzing (1,000), HTTP error classification & tool argument validation (1,000) | `tests/stress-10k.test.ts` | **PASS** (10/10, 40,921ms) |
 
 ---
 

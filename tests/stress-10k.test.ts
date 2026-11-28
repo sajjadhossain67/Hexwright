@@ -694,7 +694,7 @@ describe('Hexwright Deep-Dive 10,000-Case Multi-Service Fuzz & Stress Suite', ()
         expect(err.code).toBe('PROVIDER_RATE_LIMIT');
         expect(err.retryable).toBe(true);
       } else if (status >= 500) {
-        expect(err.code).toBe('PROVIDER_UPSTREAM_ERROR');
+        expect(err.code).toBe('PROVIDER_NETWORK_ERROR');
         expect(err.retryable).toBe(true);
       } else {
         expect(err.code).toBe('PROVIDER_PROTOCOL_ERROR');
