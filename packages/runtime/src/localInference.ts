@@ -7,9 +7,16 @@ import { HexwrightError, LocalGgufConfig, LocalRuntimeStatus } from '@hexwright/
 
 const MAX_LOG_LINES = 200;
 
+export interface DetectedLocalServer {
+  name: string;
+  baseUrl: string;
+  models: string[];
+}
+
 export interface LocalRuntimeDetection {
   runtimeBinaries: string[];
   ggufFiles: string[];
+  runningServers: DetectedLocalServer[];
 }
 
 export function killProcessTree(pid: number): void {
@@ -90,7 +97,7 @@ export class LocalInferenceManager {
     return null;
   }
 
-  detectInstalledAssets(): LocalRuntimeDetection {
+  async detectInstalledAssets(): Promise<LocalRuntimeDetection> {
     const home = os.homedir();
     const binaries = new Set<string>();
     const ggufs = new Set<string>();
@@ -139,9 +146,34 @@ export class LocalInferenceManager {
       scanForName(dir, (n) => n.endsWith('.gguf'), ggufs, 0);
     }
 
+    // Probe loopback-only local model servers (works 100% offline, 500ms timeout each)
+    const serverProbes: Array<{ name: string; baseUrl: string }> = [
+      { name: 'Ollama', baseUrl: 'http://127.0.0.1:11434/v1' },
+      { name: 'LM Studio', baseUrl: 'http://127.0.0.1:1234/v1' },
+      { name: 'llama.cpp Server', baseUrl: 'http://127.0.0.1:8080/v1' }
+    ];
+
+    const runningServers: DetectedLocalServer[] = [];
+    await Promise.all(
+      serverProbes.map(async (probe) => {
+        try {
+          const res = await fetch(`${probe.baseUrl}/models`, { signal: AbortSignal.timeout(500) });
+          if (!res.ok) return;
+          const json = (await res.json()) as { data?: Array<{ id?: string }> };
+          const models = (json.data ?? [])
+            .map((m) => m.id)
+            .filter((id): id is string => typeof id === 'string' && id.length > 0);
+          runningServers.push({ name: probe.name, baseUrl: probe.baseUrl, models });
+        } catch {
+          // server not listening on loopback
+        }
+      })
+    );
+
     return {
       runtimeBinaries: [...binaries],
-      ggufFiles: [...ggufs]
+      ggufFiles: [...ggufs],
+      runningServers
     };
   }
 

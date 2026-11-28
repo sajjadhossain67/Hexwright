@@ -308,9 +308,17 @@ try {
   await page.click('[data-testid="sidebar-tab-git"]');
   await page.waitForFunction(() => document.body.innerText.includes('No Git metadata'), null, { timeout: 5000 });
 
-  // Verify Settings -> Appearance displays Liquid Glass Dark & Light cards
+  // Verify Settings -> Local GGUF Runtime shows auto-detected local assets & 1-click Add & Load
   await page.click('[data-testid="btn-open-settings"]');
   await page.waitForSelector('[data-testid="settings-modal"]');
+  await page.click('[data-testid="settings-tab-local"]');
+  await page.waitForFunction(
+    () => document.body.innerText.includes('Managed llama.cpp Runtime Status') && document.body.innerText.includes('Detected Local Assets'),
+    null,
+    { timeout: 5000 }
+  );
+
+  // Verify Settings -> Appearance displays Liquid Glass Dark & Light cards
   await page.click('[data-testid="settings-tab-appearance"]');
   await page.waitForSelector('[data-testid="theme-card-glass-dark"]');
   await page.waitForSelector('[data-testid="theme-card-glass-light"]');

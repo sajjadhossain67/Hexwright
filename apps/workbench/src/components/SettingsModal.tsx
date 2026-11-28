@@ -128,9 +128,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [ggufPreferGpu, setGgufPreferGpu] = useState(true);
   const [ggufGpuLayers, setGgufGpuLayers] = useState(99);
   const [ggufThreads, setGgufThreads] = useState(4);
-  const [detectedAssets, setDetectedAssets] = useState<{ runtimeBinaries: string[]; ggufFiles: string[] }>({
+  const [detectedAssets, setDetectedAssets] = useState<{
+    runtimeBinaries: string[];
+    ggufFiles: string[];
+    runningServers: Array<{ name: string; baseUrl: string; models: string[] }>;
+  }>({
     runtimeBinaries: [],
-    ggufFiles: []
+    ggufFiles: [],
+    runningServers: []
   });
 
   const [testResult, setTestResult] = useState<ConnectionTestResult | null>(null);
@@ -899,8 +904,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               <div className="hw-card">
-                <div style={{ fontWeight: 600, marginBottom: 8 }}>Detected Local Assets on This Machine</div>
-                <div style={{ fontSize: 12, color: 'var(--hw-text-secondary)', marginBottom: 6 }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+                  <div style={{ fontWeight: 600 }}>Detected Local Assets & Servers on This Machine</div>
+                  <button
+                    type="button"
+                    className="hw-btn"
+                    style={{ height: 24, fontSize: 11 }}
+                    onClick={() => void ipc.detectLocalAssets().then(setDetectedAssets).catch(() => {})}
+                  >
+                    <RefreshCw size={11} /> Rescan
+                  </button>
+                </div>
+
+                <div style={{ fontSize: 12, color: 'var(--hw-text-secondary)', marginBottom: 4 }}>
                   llama-server binaries: {detectedAssets.runtimeBinaries.length || 'None found automatically'}
                 </div>
                 {detectedAssets.runtimeBinaries.map((b) => (
@@ -908,12 +924,116 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {b}
                   </div>
                 ))}
-                <div style={{ fontSize: 12, color: 'var(--hw-text-secondary)', marginTop: 8, marginBottom: 6 }}>
+
+                <div style={{ fontSize: 12, color: 'var(--hw-text-secondary)', marginTop: 10, marginBottom: 6 }}>
                   GGUF weights: {detectedAssets.ggufFiles.length || 'None found automatically'}
                 </div>
-                {detectedAssets.ggufFiles.map((g) => (
-                  <div key={g} className="hw-mono" style={{ fontSize: 11, marginBottom: 2 }}>
-                    {g}
+                {detectedAssets.ggufFiles.map((g) => {
+                  const fileName = g.split(/[\\/]/).pop() ?? 'local-model.gguf';
+                  const defaultBin = detectedAssets.runtimeBinaries[0] ?? '';
+                  return (
+                    <div
+                      key={g}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        padding: '5px 0',
+                        borderBottom: '1px solid var(--hw-border)'
+                      }}
+                    >
+                      <span className="hw-mono" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        {g}
+                      </span>
+                      <button
+                        type="button"
+                        className="hw-btn hw-btn-primary"
+                        style={{ height: 24, fontSize: 11 }}
+                        disabled={!defaultBin}
+                        onClick={async () => {
+                          const saved = await ipc.saveProvider({
+                            displayName: `Local ${fileName.replace(/\.gguf$/i, '')}`,
+                            protocol: 'local-gguf',
+                            baseUrl: '',
+                            modelId: fileName,
+                            headers: [],
+                            isLocal: true,
+                            capabilities: {
+                              streaming: true,
+                              toolCalls: false,
+                              modelListing: false,
+                              contextSize: 8192,
+                              usageReporting: true
+                            },
+                            localGguf: {
+                              runtimeBinaryPath: defaultBin,
+                              modelFilePath: g,
+                              contextSize: 8192,
+                              preferGpu: true,
+                              gpuLayers: 99,
+                              threads: 4,
+                              port: 0
+                            }
+                          });
+                          await onRefreshProviders();
+                          setStatusMessage(`Created Local GGUF profile "${saved.displayName}". Loading model...`);
+                          await ipc.startLocalRuntime(saved.id);
+                        }}
+                        data-testid={`btn-quick-load-gguf-${fileName}`}
+                      >
+                        <Play size={11} /> Add & Load
+                      </button>
+                    </div>
+                  );
+                })}
+
+                <div style={{ fontSize: 12, color: 'var(--hw-text-secondary)', marginTop: 10, marginBottom: 6 }}>
+                  Running local servers (Ollama / LM Studio / llama.cpp):{' '}
+                  {detectedAssets.runningServers.length || 'None listening on loopback right now'}
+                </div>
+                {detectedAssets.runningServers.map((srv) => (
+                  <div
+                    key={srv.baseUrl}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      padding: '5px 0'
+                    }}
+                  >
+                    <div>
+                      <strong>{srv.name}</strong>{' '}
+                      <span className="hw-mono" style={{ fontSize: 11, color: 'var(--hw-text-secondary)' }}>
+                        {srv.baseUrl}
+                      </span>
+                      {srv.models.length > 0 && (
+                        <div className="hw-mono" style={{ fontSize: 11, color: 'var(--hw-text-muted)' }}>
+                          Models: {srv.models.slice(0, 5).join(', ')}
+                        </div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="hw-btn hw-btn-primary"
+                      style={{ height: 24, fontSize: 11 }}
+                      onClick={async () => {
+                        const model = srv.models[0] ?? 'local-model';
+                        const saved = await ipc.saveProvider({
+                          displayName: `${srv.name} (${model})`,
+                          protocol: 'local-server',
+                          baseUrl: srv.baseUrl,
+                          modelId: model,
+                          headers: [],
+                          isLocal: true
+                        });
+                        await onRefreshProviders();
+                        setStatusMessage(`Added running local server profile "${saved.displayName}".`);
+                      }}
+                    >
+                      <Plus size={11} /> Add Server
+                    </button>
                   </div>
                 ))}
               </div>

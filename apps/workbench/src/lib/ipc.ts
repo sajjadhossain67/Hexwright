@@ -211,7 +211,11 @@ export const ipc = {
     bridge().invoke<LocalRuntimeStatus>(IPC_CHANNELS.LOCAL_RUNTIME_START, { profileId }),
   stopLocalRuntime: () => bridge().invoke<LocalRuntimeStatus>(IPC_CHANNELS.LOCAL_RUNTIME_STOP),
   detectLocalAssets: () =>
-    bridge().invoke<{ runtimeBinaries: string[]; ggufFiles: string[] }>(IPC_CHANNELS.LOCAL_RUNTIME_DETECT),
+    bridge().invoke<{
+      runtimeBinaries: string[];
+      ggufFiles: string[];
+      runningServers: Array<{ name: string; baseUrl: string; models: string[] }>;
+    }>(IPC_CHANNELS.LOCAL_RUNTIME_DETECT),
 
   previewContext: (payload: {
     workspaceId: string;
