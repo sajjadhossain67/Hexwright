@@ -76,7 +76,37 @@ describe('Runtime services: FS sandbox, Unicode/spaces, TS nav, Git, PTY, Isolat
 
     const hover = tsRuntime.getHover(ws, 'src/main.ts', 2, 24);
     expect(hover?.contents).toContain('addNumbers');
+
+    // Document symbols (Outline) + Find All References + Format Document
+    const syms = tsRuntime.getDocumentSymbols(ws, 'src/math.ts');
+    expect(syms.some((s) => s.name === 'addNumbers' && s.line === 2)).toBe(true);
+
+    const refs = tsRuntime.getReferences(ws, 'src/math.ts', 2, 17);
+    expect(refs.some((r) => r.relativePath === 'src/main.ts' && r.line === 2)).toBe(true);
+
+    const ugly = 'export function   foo(a:number,b:number){return a+b;}\n';
+    const formatted = tsRuntime.formatDocument(ws, 'src/math.ts', ugly, 2);
+    expect(formatted).toContain('foo(a: number, b: number)');
     tsRuntime.disposeWorkspace(ws);
+  });
+
+  it('supports regex project search, project-wide replace, and rejects invalid regex cleanly', async () => {
+    const ws = makeTempDir('hexwright-regex-');
+    const wfs = new WorkspaceFileSystem();
+    await wfs.createEntry(ws, 'a.ts', false, 'const foo1 = 10;\nconst foo2 = 20;\n');
+    await wfs.createEntry(ws, 'b.ts', false, 'const bar = foo1 + foo2;\n');
+
+    const matches = await wfs.searchProject(ws, 'foo\\d+', { regex: true });
+    expect(matches.length).toBe(3);
+
+    await expect(wfs.searchProject(ws, '[unclosed', { regex: true })).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR'
+    });
+
+    const replaced = await wfs.replaceInProject(ws, 'foo(\\d+)', 'item_$1', { regex: true });
+    expect(replaced.filesModified.length).toBe(2);
+    expect(replaced.totalReplacements).toBe(4);
+    expect((await wfs.readFile(ws, 'b.ts')).content).toContain('item_1 + item_2');
   });
 
   it('supports non-Git folders and stages/commits one file while keeping another unstaged', async () => {
@@ -107,6 +137,18 @@ describe('Runtime services: FS sandbox, Unicode/spaces, TS nav, Git, PTY, Isolat
     expect(committed.commitHash.length).toBeGreaterThan(0);
     expect(committed.state.files.some((f) => f.relativePath === 'a.txt')).toBe(false);
     expect(committed.state.files.find((f) => f.relativePath === 'b.txt')?.unstaged).toBe(true);
+
+    // Git branches, create & checkout, invalid branch rejection, and commit log
+    const log = await git.getLog(nonGitDir, 5);
+    expect(log[0]?.subject).toBe('commit only a');
+
+    await git.checkoutBranch(nonGitDir, 'feature/top5', true);
+    const branches = await git.listBranches(nonGitDir);
+    expect(branches.some((b) => b.name === 'feature/top5' && b.current)).toBe(true);
+
+    await expect(git.checkoutBranch(nonGitDir, 'bad branch name', true)).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR'
+    });
   });
 
   it('spawns a real interactive PTY terminal, handles resize, and executes commands', async () => {

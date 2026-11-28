@@ -227,10 +227,25 @@ function registerAllHandlers(b: HexwrightBackend): void {
   registerIpcHandler(
     IPC_CHANNELS.FS_SEARCH,
     IpcSchemas[IPC_CHANNELS.FS_SEARCH],
-    ({ workspaceId, query, caseSensitive, maxResults }) => {
+    ({ workspaceId, query, caseSensitive, regex, maxResults }) => {
       const ws = b.storage.getWorkspace(workspaceId);
       if (!ws) throw new HexwrightError('VALIDATION_ERROR', `Workspace not found: ${workspaceId}`);
-      return b.fs.searchProject(ws.rootPath, query, { caseSensitive, maxResults, excludedPaths: ws.excludedPaths });
+      return b.fs.searchProject(ws.rootPath, query, { caseSensitive, regex, maxResults, excludedPaths: ws.excludedPaths });
+    }
+  );
+
+  registerIpcHandler(
+    IPC_CHANNELS.FS_REPLACE,
+    IpcSchemas[IPC_CHANNELS.FS_REPLACE],
+    ({ workspaceId, query, replacement, caseSensitive, regex, includePaths }) => {
+      const ws = b.storage.getWorkspace(workspaceId);
+      if (!ws) throw new HexwrightError('VALIDATION_ERROR', `Workspace not found: ${workspaceId}`);
+      return b.fs.replaceInProject(ws.rootPath, query, replacement, {
+        caseSensitive,
+        regex,
+        includePaths,
+        excludedPaths: ws.excludedPaths
+      });
     }
   );
 
@@ -265,6 +280,36 @@ function registerAllHandlers(b: HexwrightBackend): void {
     }
   );
 
+  registerIpcHandler(
+    IPC_CHANNELS.LANG_SYMBOLS,
+    IpcSchemas[IPC_CHANNELS.LANG_SYMBOLS],
+    ({ workspaceId, relativePath, content }) => {
+      const ws = b.storage.getWorkspace(workspaceId);
+      if (!ws) throw new HexwrightError('VALIDATION_ERROR', `Workspace not found: ${workspaceId}`);
+      return b.tsLang.getDocumentSymbols(ws.rootPath, relativePath, content);
+    }
+  );
+
+  registerIpcHandler(
+    IPC_CHANNELS.LANG_REFERENCES,
+    IpcSchemas[IPC_CHANNELS.LANG_REFERENCES],
+    ({ workspaceId, relativePath, line, column, content }) => {
+      const ws = b.storage.getWorkspace(workspaceId);
+      if (!ws) throw new HexwrightError('VALIDATION_ERROR', `Workspace not found: ${workspaceId}`);
+      return b.tsLang.getReferences(ws.rootPath, relativePath, line, column, content);
+    }
+  );
+
+  registerIpcHandler(
+    IPC_CHANNELS.LANG_FORMAT,
+    IpcSchemas[IPC_CHANNELS.LANG_FORMAT],
+    ({ workspaceId, relativePath, content, tabSize }) => {
+      const ws = b.storage.getWorkspace(workspaceId);
+      if (!ws) throw new HexwrightError('VALIDATION_ERROR', `Workspace not found: ${workspaceId}`);
+      return { formatted: b.tsLang.formatDocument(ws.rootPath, relativePath, content, tabSize) };
+    }
+  );
+
   // Git
   registerIpcHandler(IPC_CHANNELS.GIT_STATUS, IpcSchemas[IPC_CHANNELS.GIT_STATUS], ({ workspaceId }) =>
     b.gitStatus(workspaceId)
@@ -281,6 +326,21 @@ function registerAllHandlers(b: HexwrightBackend): void {
   registerIpcHandler(IPC_CHANNELS.GIT_COMMIT, IpcSchemas[IPC_CHANNELS.GIT_COMMIT], ({ workspaceId, message }) =>
     b.gitCommit(workspaceId, message)
   );
+  registerIpcHandler(IPC_CHANNELS.GIT_BRANCHES, IpcSchemas[IPC_CHANNELS.GIT_BRANCHES], ({ workspaceId }) => {
+    const ws = b.storage.getWorkspace(workspaceId);
+    if (!ws) throw new HexwrightError('VALIDATION_ERROR', `Workspace not found: ${workspaceId}`);
+    return b.git.listBranches(ws.rootPath);
+  });
+  registerIpcHandler(IPC_CHANNELS.GIT_CHECKOUT, IpcSchemas[IPC_CHANNELS.GIT_CHECKOUT], ({ workspaceId, branch, create }) => {
+    const ws = b.storage.getWorkspace(workspaceId);
+    if (!ws) throw new HexwrightError('VALIDATION_ERROR', `Workspace not found: ${workspaceId}`);
+    return b.git.checkoutBranch(ws.rootPath, branch, create);
+  });
+  registerIpcHandler(IPC_CHANNELS.GIT_LOG, IpcSchemas[IPC_CHANNELS.GIT_LOG], ({ workspaceId, limit }) => {
+    const ws = b.storage.getWorkspace(workspaceId);
+    if (!ws) throw new HexwrightError('VALIDATION_ERROR', `Workspace not found: ${workspaceId}`);
+    return b.git.getLog(ws.rootPath, limit);
+  });
 
   // Terminal
   registerIpcHandler(IPC_CHANNELS.TERM_CREATE, IpcSchemas[IPC_CHANNELS.TERM_CREATE], ({ workspaceId, cols, rows }) =>

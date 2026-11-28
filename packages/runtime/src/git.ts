@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { GitFileStatus, GitRepoState, HexwrightError } from '@hexwright/contracts';
+import { GitBranchInfo, GitCommitEntry, GitFileStatus, GitRepoState, HexwrightError } from '@hexwright/contracts';
 import { resolveWorkspacePath } from './filesystem.js';
 
 const execFileAsync = promisify(execFile);
@@ -172,5 +172,50 @@ export class GitService {
   async initRepo(workspaceRoot: string): Promise<GitRepoState> {
     await runGit(path.resolve(workspaceRoot), ['init']);
     return this.getStatus(workspaceRoot);
+  }
+
+  async listBranches(workspaceRoot: string): Promise<GitBranchInfo[]> {
+    if (!(await this.isGitRepository(workspaceRoot))) return [];
+    const { stdout } = await runGit(workspaceRoot, ['branch', '--format=%(HEAD)|%(refname:short)']);
+    return stdout
+      .split(/\r?\n/)
+      .filter((l) => l.trim().length > 0)
+      .map((line) => {
+        const [head, name] = line.split('|');
+        return { name: (name ?? '').trim(), current: head?.trim() === '*' };
+      })
+      .filter((b) => b.name.length > 0);
+  }
+
+  async checkoutBranch(workspaceRoot: string, branch: string, create = false): Promise<GitRepoState> {
+    const clean = branch.trim();
+    if (!clean || /[\s~^:?*[\]\\]/.test(clean) || clean.startsWith('-')) {
+      throw new HexwrightError('VALIDATION_ERROR', `Invalid Git branch name: "${branch}"`);
+    }
+    const args = create ? ['checkout', '-b', clean] : ['checkout', clean];
+    await runGit(workspaceRoot, args);
+    return this.getStatus(workspaceRoot);
+  }
+
+  async getLog(workspaceRoot: string, limit = 15): Promise<GitCommitEntry[]> {
+    if (!(await this.isGitRepository(workspaceRoot))) return [];
+    try {
+      const { stdout } = await runGit(workspaceRoot, [
+        'log',
+        `-n`,
+        String(limit),
+        '--pretty=format:%h%x1f%an%x1f%ar%x1f%s'
+      ]);
+      return stdout
+        .split(/\r?\n/)
+        .filter((l) => l.trim().length > 0)
+        .map((line) => {
+          const [hash = '', author = '', relativeDate = '', subject = ''] = line.split('\x1f');
+          return { hash, author, relativeDate, subject };
+        });
+    } catch {
+      // Unborn HEAD (no commits yet)
+      return [];
+    }
   }
 }

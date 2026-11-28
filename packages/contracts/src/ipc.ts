@@ -25,11 +25,15 @@ export const IPC_CHANNELS = {
   FS_RENAME_PATH: 'hexwright:fs:renamePath',
   FS_DELETE_PATH: 'hexwright:fs:deletePath',
   FS_SEARCH: 'hexwright:fs:search',
+  FS_REPLACE: 'hexwright:fs:replace',
 
   // Language Service (TS/JS)
   LANG_DIAGNOSTICS: 'hexwright:lang:diagnostics',
   LANG_DEFINITION: 'hexwright:lang:definition',
   LANG_HOVER: 'hexwright:lang:hover',
+  LANG_SYMBOLS: 'hexwright:lang:symbols',
+  LANG_REFERENCES: 'hexwright:lang:references',
+  LANG_FORMAT: 'hexwright:lang:format',
 
   // Git
   GIT_STATUS: 'hexwright:git:status',
@@ -37,6 +41,9 @@ export const IPC_CHANNELS = {
   GIT_STAGE: 'hexwright:git:stage',
   GIT_UNSTAGE: 'hexwright:git:unstage',
   GIT_COMMIT: 'hexwright:git:commit',
+  GIT_BRANCHES: 'hexwright:git:branches',
+  GIT_CHECKOUT: 'hexwright:git:checkout',
+  GIT_LOG: 'hexwright:git:log',
 
   // Terminal
   TERM_CREATE: 'hexwright:term:create',
@@ -118,7 +125,16 @@ export const IpcSchemas = {
     workspaceId: z.string().min(1),
     query: z.string().min(1),
     caseSensitive: z.boolean().default(false),
-    maxResults: z.number().int().min(1).max(500).default(100)
+    regex: z.boolean().default(false),
+    maxResults: z.number().int().min(1).max(500).default(150)
+  }),
+  [IPC_CHANNELS.FS_REPLACE]: z.object({
+    workspaceId: z.string().min(1),
+    query: z.string().min(1),
+    replacement: z.string(),
+    caseSensitive: z.boolean().default(false),
+    regex: z.boolean().default(false),
+    includePaths: z.array(z.string()).optional()
   }),
   [IPC_CHANNELS.LANG_DIAGNOSTICS]: z.object({
     workspaceId: z.string().min(1),
@@ -139,11 +155,39 @@ export const IpcSchemas = {
     column: z.number().int().min(1),
     content: z.string().optional()
   }),
+  [IPC_CHANNELS.LANG_SYMBOLS]: z.object({
+    workspaceId: z.string().min(1),
+    relativePath: z.string().min(1),
+    content: z.string().optional()
+  }),
+  [IPC_CHANNELS.LANG_REFERENCES]: z.object({
+    workspaceId: z.string().min(1),
+    relativePath: z.string().min(1),
+    line: z.number().int().min(1),
+    column: z.number().int().min(1),
+    content: z.string().optional()
+  }),
+  [IPC_CHANNELS.LANG_FORMAT]: z.object({
+    workspaceId: z.string().min(1),
+    relativePath: z.string().min(1),
+    content: z.string(),
+    tabSize: z.number().int().min(2).max(8).default(2)
+  }),
   [IPC_CHANNELS.GIT_STATUS]: z.object({ workspaceId: z.string().min(1) }),
   [IPC_CHANNELS.GIT_DIFF]: z.object({ workspaceId: z.string().min(1), relativePath: z.string().optional(), staged: z.boolean().default(false) }),
   [IPC_CHANNELS.GIT_STAGE]: z.object({ workspaceId: z.string().min(1), paths: z.array(z.string().min(1)).min(1) }),
   [IPC_CHANNELS.GIT_UNSTAGE]: z.object({ workspaceId: z.string().min(1), paths: z.array(z.string().min(1)).min(1) }),
   [IPC_CHANNELS.GIT_COMMIT]: z.object({ workspaceId: z.string().min(1), message: z.string().min(1) }),
+  [IPC_CHANNELS.GIT_BRANCHES]: z.object({ workspaceId: z.string().min(1) }),
+  [IPC_CHANNELS.GIT_CHECKOUT]: z.object({
+    workspaceId: z.string().min(1),
+    branch: z.string().min(1),
+    create: z.boolean().default(false)
+  }),
+  [IPC_CHANNELS.GIT_LOG]: z.object({
+    workspaceId: z.string().min(1),
+    limit: z.number().int().min(1).max(100).default(15)
+  }),
   [IPC_CHANNELS.TERM_CREATE]: z.object({ workspaceId: z.string().min(1), cols: z.number().int().min(10).default(100), rows: z.number().int().min(5).default(24) }),
   [IPC_CHANNELS.TERM_WRITE]: z.object({ terminalId: z.string().min(1), data: z.string() }),
   [IPC_CHANNELS.TERM_RESIZE]: z.object({ terminalId: z.string().min(1), cols: z.number().int().min(10), rows: z.number().int().min(5) }),

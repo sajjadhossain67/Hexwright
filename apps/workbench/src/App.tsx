@@ -2,8 +2,10 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Command,
   FolderOpen,
+  Maximize2,
   Moon,
   PanelRight,
+  Search,
   Settings,
   Sparkles,
   Sun,
@@ -15,9 +17,12 @@ import {
   AppPreferencesSchema,
   ContextPreview,
   DiagnosticItem,
+  DocumentSymbol,
   EditorBuffer,
   EditorSelection,
   FileNode,
+  GitBranchInfo,
+  GitCommitEntry,
   GitRepoState,
   LocalRuntimeStatus,
   MessageRecord,
@@ -26,6 +31,7 @@ import {
   ProviderProfile,
   RunRecord,
   SessionRecord,
+  SymbolLocation,
   TaskExecutionResult,
   ToolCallLog,
   WorkbenchEvent,
@@ -38,6 +44,19 @@ import { TerminalPanel } from './components/TerminalPanel';
 import { MalvekPanel } from './components/MalvekPanel';
 import { SettingsModal } from './components/SettingsModal';
 import { CommandPalette, PaletteAction } from './components/CommandPalette';
+import { QuickOpenModal } from './components/QuickOpenModal';
+
+function flattenFileTree(nodes: FileNode[]): string[] {
+  const out: string[] = [];
+  const walk = (list: FileNode[]) => {
+    for (const n of list) {
+      if (n.type === 'file') out.push(n.relativePath);
+      else if (n.children) walk(n.children);
+    }
+  };
+  walk(nodes);
+  return out;
+}
 
 export const App: React.FC = () => {
   const [preferences, setPreferences] = useState<AppPreferences>(() => AppPreferencesSchema.parse({}));
@@ -54,10 +73,19 @@ export const App: React.FC = () => {
   const [splitPath, setSplitPath] = useState<string | null>(null);
   const [selection, setSelection] = useState<EditorSelection | null>(null);
   const [diagnostics, setDiagnostics] = useState<DiagnosticItem[]>([]);
+  const [symbols, setSymbols] = useState<DocumentSymbol[]>([]);
+  const [references, setReferences] = useState<SymbolLocation[]>([]);
   const [searchResults, setSearchResults] = useState<ProjectSearchMatch[]>([]);
   const [gitState, setGitState] = useState<GitRepoState | null>(null);
+  const [gitBranches, setGitBranches] = useState<GitBranchInfo[]>([]);
+  const [gitLog, setGitLog] = useState<GitCommitEntry[]>([]);
   const [gitDiffPreview, setGitDiffPreview] = useState<{ title: string; diff: string } | null>(null);
   const [jumpTarget, setJumpTarget] = useState<{ relativePath: string; line: number; column?: number; nonce: number } | null>(null);
+  const [quickOpenMode, setQuickOpenMode] = useState<'files' | 'symbols' | null>(null);
+  const [inlineEditOpen, setInlineEditOpen] = useState(false);
+  const [minimapEnabled, setMinimapEnabled] = useState(true);
+  const [zenMode, setZenMode] = useState(false);
+  const [cursorPos, setCursorPos] = useState<{ line: number; column: number } | null>(null);
 
   const [profiles, setProfiles] = useState<ProviderProfile[]>([]);
   const [selectedProfileId, setSelectedProfileId] = useState<string | null>(null);
@@ -122,14 +150,18 @@ export const App: React.FC = () => {
   }, []);
 
   const refreshWorkspaceData = useCallback(async (ws: WorkspaceSettings) => {
-    const [nextTree, nextGit, nextSessions, nextTasks] = await Promise.all([
+    const [nextTree, nextGit, nextBranches, nextLog, nextSessions, nextTasks] = await Promise.all([
       ipc.listTree(ws.id),
       ipc.gitStatus(ws.id),
+      ipc.gitBranches(ws.id).catch(() => []),
+      ipc.gitLog(ws.id, 15).catch(() => []),
       ipc.listSessions(ws.id),
       ipc.listTasks(ws.id)
     ]);
     setTree(nextTree);
     setGitState(nextGit);
+    setGitBranches(nextBranches);
+    setGitLog(nextLog);
     setSessions(nextSessions);
     setTaskRuns(nextTasks);
   }, []);
@@ -308,9 +340,12 @@ export const App: React.FC = () => {
     return () => clearTimeout(timer);
   }, [workspace?.id, activeSessionId, selectedProfileId, selectedModelId, prompt, selection, pinnedFiles, excludedFiles, buffers]);
 
-  // Refresh TypeScript/JavaScript diagnostics for active file
+  // Refresh TypeScript/JavaScript diagnostics & document outline symbols for active file
   useEffect(() => {
-    if (!workspace || !activePath) return;
+    if (!workspace || !activePath) {
+      setSymbols([]);
+      return;
+    }
     const buf = buffers.find((b) => b.relativePath === activePath);
     if (!buf) return;
     const timer = setTimeout(() => {
@@ -320,6 +355,10 @@ export const App: React.FC = () => {
           setDiagnostics((prev) => [...prev.filter((d) => d.relativePath !== activePath), ...diags]);
         })
         .catch(() => {});
+      void ipc
+        .getSymbols(workspace.id, activePath, buf.content)
+        .then(setSymbols)
+        .catch(() => setSymbols([]));
     }, 260);
     return () => clearTimeout(timer);
   }, [workspace?.id, activePath, buffers]);
@@ -547,7 +586,7 @@ export const App: React.FC = () => {
   );
 
   const handleSendToMalvek = useCallback(
-    async (confirmedHostedSwitch = false, promptOverride?: string) => {
+    async (confirmedHostedSwitch = false, promptOverride?: string, modeOverride?: AgentMode) => {
       const effectivePrompt = (promptOverride ?? prompt).trim();
       if (!workspace || !selectedProfileId || !effectivePrompt) return;
       const profile = profiles.find((p) => p.id === selectedProfileId);
@@ -561,7 +600,7 @@ export const App: React.FC = () => {
         const res = await ipc.startRun({
           workspaceId: workspace.id,
           sessionId: activeSessionId ?? undefined,
-          mode: agentMode,
+          mode: modeOverride ?? agentMode,
           prompt: userPrompt,
           providerProfileId: selectedProfileId,
           modelId,
@@ -626,13 +665,24 @@ export const App: React.FC = () => {
     setPreferences(updated);
   }, []);
 
-  // Global keyboard shortcuts
+  // Global keyboard shortcuts (VS Code / Cursor / Zed / JetBrains muscle memory)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'p') {
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+      if (mod && e.shiftKey && key === 'p') {
         e.preventDefault();
         setPaletteOpen((v) => !v);
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      } else if (mod && !e.shiftKey && key === 'p') {
+        e.preventDefault();
+        setQuickOpenMode('files');
+      } else if (mod && e.shiftKey && key === 'o') {
+        e.preventDefault();
+        setQuickOpenMode('symbols');
+      } else if (mod && !e.shiftKey && key === 'k') {
+        e.preventDefault();
+        if (activePath) setInlineEditOpen((v) => !v);
+      } else if (mod && !e.shiftKey && key === 's') {
         if (activePath) {
           e.preventDefault();
           void handleSaveBuffer(activePath);
@@ -643,9 +693,39 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKey);
   }, [activePath, handleSaveBuffer]);
 
+  const workspaceFiles = useMemo(() => flattenFileTree(tree), [tree]);
+
   const paletteActions: PaletteAction[] = useMemo(
     () => [
+      { id: 'quick-open', category: 'Navigation', label: 'Quick Open File...', shortcut: 'Ctrl+P', run: () => setQuickOpenMode('files') },
+      { id: 'symbol-outline', category: 'Navigation', label: 'Go to Symbol in Editor...', shortcut: 'Ctrl+Shift+O', run: () => setQuickOpenMode('symbols') },
+      { id: 'inline-edit', category: preferences.branding.agentName, label: 'Inline Edit Selection', shortcut: 'Ctrl+K', run: () => activePath && setInlineEditOpen(true) },
+      {
+        id: 'format-doc',
+        category: 'Editor',
+        label: 'Format Active Document',
+        shortcut: 'Shift+Alt+F',
+        run: async () => {
+          if (!workspace || !activePath) return;
+          const buf = buffersRef.current.find((b) => b.relativePath === activePath);
+          if (!buf) return;
+          const res = await ipc.formatDocument(workspace.id, activePath, buf.content, preferences.tabSize);
+          if (res.formatted !== buf.content) handleChangeBuffer(activePath, res.formatted);
+        }
+      },
       { id: 'open-folder', category: 'Workspace', label: 'Open Folder...', run: () => void handleOpenFolderDialog() },
+      {
+        id: 'zen-toggle',
+        category: 'View',
+        label: zenMode ? 'Exit Zen Focus Mode' : 'Enter Zen Focus Mode',
+        run: () => setZenMode((v) => !v)
+      },
+      {
+        id: 'minimap-toggle',
+        category: 'Editor',
+        label: minimapEnabled ? 'Hide Editor Minimap' : 'Show Editor Minimap',
+        run: () => setMinimapEnabled((v) => !v)
+      },
       {
         id: 'theme-toggle',
         category: 'Appearance',
@@ -696,7 +776,7 @@ export const App: React.FC = () => {
         }
       }
     ],
-    [preferences, agentOpen, buffers, activePath, handleOpenFolderDialog, handleUpdatePreferences]
+    [preferences, agentOpen, buffers, activePath, workspace, zenMode, minimapEnabled, handleOpenFolderDialog, handleUpdatePreferences, handleChangeBuffer]
   );
 
   const startDragResize = useCallback(
@@ -745,8 +825,21 @@ export const App: React.FC = () => {
             <FolderOpen size={13} />
             {workspace ? workspace.name : 'Open Folder'}
           </button>
+          <button type="button" className="hw-btn" onClick={() => setQuickOpenMode('files')} data-testid="btn-quick-open">
+            <Search size={12} /> Quick Open
+          </button>
           <button type="button" className="hw-btn" onClick={() => setPaletteOpen(true)} data-testid="btn-command-palette">
             <Command size={12} /> Palette
+          </button>
+          <button
+            type="button"
+            className={`hw-btn hw-btn-icon ${zenMode ? 'hw-btn-primary' : ''}`}
+            title="Toggle Zen Focus Mode"
+            aria-label="Toggle Zen Mode"
+            onClick={() => setZenMode((v) => !v)}
+            data-testid="btn-zen-mode"
+          >
+            <Maximize2 size={12} />
           </button>
         </div>
 
@@ -815,72 +908,98 @@ export const App: React.FC = () => {
 
       {/* Main 3-Column Liquid Glass Workbench */}
       <div className="hw-body">
-        <ExplorerPanel
-          style={{ width: leftWidth }}
-          workspaceName={workspace?.name ?? null}
-          tree={tree}
-          activeFile={activePath}
-          dirtyFiles={dirtySet}
-          gitState={gitState}
-          searchResults={searchResults}
-          onOpenFolder={() => void handleOpenFolderDialog()}
-          onSelectFile={(rel, line) => void openFile(rel, line)}
-          onRefreshTree={() => workspace && void refreshWorkspaceData(workspace)}
-          onCreateEntry={async (rel, isDir) => {
-            if (!workspace) return;
-            await ipc.createFile(workspace.id, rel, isDir, '');
-            await refreshWorkspaceData(workspace);
-            if (!isDir) await openFile(rel);
-          }}
-          onRenameEntry={async (oldPath, newPath) => {
-            if (!workspace) return;
-            await ipc.renamePath(workspace.id, oldPath, newPath);
-            setBuffers((prev) => prev.map((b) => (b.relativePath === oldPath ? { ...b, relativePath: newPath } : b)));
-            if (activePath === oldPath) setActivePath(newPath);
-            await refreshWorkspaceData(workspace);
-          }}
-          onDeleteEntry={async (rel) => {
-            if (!workspace) return;
-            await ipc.deletePath(workspace.id, rel);
-            setBuffers((prev) => prev.filter((b) => b.relativePath !== rel));
-            if (activePath === rel) setActivePath(null);
-            await refreshWorkspaceData(workspace);
-          }}
-          onSearch={async (query, caseSensitive) => {
-            if (!workspace) return;
-            const res = await ipc.searchProject(workspace.id, query, caseSensitive);
-            setSearchResults(res);
-          }}
-          onGitRefresh={() => workspace && void ipc.gitStatus(workspace.id).then(setGitState)}
-          onGitStage={async (paths) => {
-            if (!workspace) return;
-            setGitState(await ipc.gitStage(workspace.id, paths));
-          }}
-          onGitUnstage={async (paths) => {
-            if (!workspace) return;
-            setGitState(await ipc.gitUnstage(workspace.id, paths));
-          }}
-          onGitCommit={async (message) => {
-            if (!workspace) return;
-            const res = await ipc.gitCommit(workspace.id, message);
-            setGitState(res.state);
-            showToast(`Committed ${res.commitHash}`);
-          }}
-          onGitInspectDiff={async (rel, staged) => {
-            if (!workspace) return;
-            const diff = await ipc.gitDiff(workspace.id, rel, staged);
-            setReviewingProposal(null);
-            setGitDiffPreview({ title: `${staged ? 'Staged' : 'Working'} Diff: ${rel}`, diff });
-          }}
-        />
+        {!zenMode && (
+          <>
+            <ExplorerPanel
+              style={{ width: leftWidth }}
+              workspaceName={workspace?.name ?? null}
+              tree={tree}
+              activeFile={activePath}
+              dirtyFiles={dirtySet}
+              gitState={gitState}
+              gitBranches={gitBranches}
+              gitLog={gitLog}
+              searchResults={searchResults}
+              onOpenFolder={() => void handleOpenFolderDialog()}
+              onSelectFile={(rel, line) => void openFile(rel, line)}
+              onRefreshTree={() => workspace && void refreshWorkspaceData(workspace)}
+              onCreateEntry={async (rel, isDir) => {
+                if (!workspace) return;
+                await ipc.createFile(workspace.id, rel, isDir, '');
+                await refreshWorkspaceData(workspace);
+                if (!isDir) await openFile(rel);
+              }}
+              onRenameEntry={async (oldPath, newPath) => {
+                if (!workspace) return;
+                await ipc.renamePath(workspace.id, oldPath, newPath);
+                setBuffers((prev) => prev.map((b) => (b.relativePath === oldPath ? { ...b, relativePath: newPath } : b)));
+                if (activePath === oldPath) setActivePath(newPath);
+                await refreshWorkspaceData(workspace);
+              }}
+              onDeleteEntry={async (rel) => {
+                if (!workspace) return;
+                await ipc.deletePath(workspace.id, rel);
+                setBuffers((prev) => prev.filter((b) => b.relativePath !== rel));
+                if (activePath === rel) setActivePath(null);
+                await refreshWorkspaceData(workspace);
+              }}
+              onSearch={async (query, caseSensitive, regex) => {
+                if (!workspace) return;
+                const res = await ipc.searchProject(workspace.id, query, caseSensitive, regex);
+                setSearchResults(res);
+              }}
+              onReplaceAll={async (query, replacement, caseSensitive, regex) => {
+                if (!workspace) return { filesModified: [], totalReplacements: 0 };
+                const res = await ipc.replaceInProject(workspace.id, query, replacement, caseSensitive, regex);
+                await syncBuffersFromDiskPaths(res.filesModified);
+                return res;
+              }}
+              onGitRefresh={() => {
+                if (!workspace) return;
+                void ipc.gitStatus(workspace.id).then(setGitState);
+                void ipc.gitBranches(workspace.id).then(setGitBranches).catch(() => {});
+                void ipc.gitLog(workspace.id, 15).then(setGitLog).catch(() => {});
+              }}
+              onGitStage={async (paths) => {
+                if (!workspace) return;
+                setGitState(await ipc.gitStage(workspace.id, paths));
+              }}
+              onGitUnstage={async (paths) => {
+                if (!workspace) return;
+                setGitState(await ipc.gitUnstage(workspace.id, paths));
+              }}
+              onGitCommit={async (message) => {
+                if (!workspace) return;
+                const res = await ipc.gitCommit(workspace.id, message);
+                setGitState(res.state);
+                setGitLog(await ipc.gitLog(workspace.id, 15).catch(() => []));
+                showToast(`Committed ${res.commitHash}`);
+              }}
+              onGitCheckout={async (branch, create) => {
+                if (!workspace) return;
+                const nextState = await ipc.gitCheckout(workspace.id, branch, create);
+                setGitState(nextState);
+                setGitBranches(await ipc.gitBranches(workspace.id).catch(() => []));
+                setGitLog(await ipc.gitLog(workspace.id, 15).catch(() => []));
+                await syncBuffersFromDiskPaths(buffersRef.current.map((b) => b.relativePath));
+              }}
+              onGitInspectDiff={async (rel, staged) => {
+                if (!workspace) return;
+                const diff = await ipc.gitDiff(workspace.id, rel, staged);
+                setReviewingProposal(null);
+                setGitDiffPreview({ title: `${staged ? 'Staged' : 'Working'} Diff: ${rel}`, diff });
+              }}
+            />
 
-        <div
-          className="hw-resizer-v"
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="Resize sidebar"
-          onMouseDown={(e) => startDragResize('left', e)}
-        />
+            <div
+              className="hw-resizer-v"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize sidebar"
+              onMouseDown={(e) => startDragResize('left', e)}
+            />
+          </>
+        )}
 
         <main className="hw-center-column">
           <EditorPane
@@ -888,11 +1007,47 @@ export const App: React.FC = () => {
             fontSize={preferences.fontSize}
             tabSize={preferences.tabSize}
             wordWrap={preferences.wordWrap}
+            minimap={minimapEnabled}
             vimMode={preferences.vimMode}
             buffers={buffers}
             activePath={activePath}
             splitPath={splitPath}
             diagnostics={diagnostics}
+            symbols={symbols}
+            references={references}
+            inlineEditOpen={inlineEditOpen}
+            onCloseInlineEdit={() => setInlineEditOpen(false)}
+            onOpenInlineEdit={() => setInlineEditOpen(true)}
+            onSubmitInlineEdit={async (instruction) => {
+              await handleSendToMalvek(
+                true,
+                `Inline edit request for ${activePath ?? 'active file'}${selection ? ` (lines ${selection.startLine}-${selection.endLine})` : ''}: ${instruction}`,
+                'build'
+              );
+            }}
+            onOpenSymbolOutline={() => setQuickOpenMode('symbols')}
+            onFormatDocument={async (rel) => {
+              if (!workspace) return;
+              const buf = buffersRef.current.find((b) => b.relativePath === rel);
+              if (!buf) return;
+              const res = await ipc.formatDocument(workspace.id, rel, buf.content, preferences.tabSize);
+              if (res.formatted !== buf.content) {
+                handleChangeBuffer(rel, res.formatted);
+                showToast(`Formatted ${rel}`);
+              } else {
+                showToast(`${rel} is already cleanly formatted.`);
+              }
+            }}
+            onFindReferences={async (rel, line, col) => {
+              if (!workspace) return;
+              const buf = buffersRef.current.find((b) => b.relativePath === rel);
+              const refs = await ipc.getReferences(workspace.id, rel, line, col, buf?.content);
+              setReferences(refs);
+              if (refs.length === 0) showToast('No workspace references found at cursor.');
+            }}
+            onClearReferences={() => setReferences([])}
+            onJumpToReference={(r) => void openFile(r.relativePath, r.line, r.column)}
+            onCursorPositionChange={setCursorPos}
             reviewingProposal={reviewingProposal}
             conflictReview={conflictReview}
             gitDiffPreview={gitDiffPreview}
@@ -976,7 +1131,7 @@ export const App: React.FC = () => {
           />
         </main>
 
-        {agentOpen && (
+        {agentOpen && !zenMode && (
           <>
             <div
               className="hw-resizer-v"
@@ -1046,6 +1201,7 @@ export const App: React.FC = () => {
             streamingText={streamingText}
             selection={selection}
             contextPreview={contextPreview}
+            workspaceFiles={workspaceFiles}
             pinnedFiles={pinnedFiles}
             excludedFiles={excludedFiles}
             onTogglePinFile={(rel) =>
@@ -1090,11 +1246,26 @@ export const App: React.FC = () => {
           {toast && <span style={{ color: 'var(--hw-accent-bright)', fontWeight: 600 }}>{toast}</span>}
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          {cursorPos && <span>Ln {cursorPos.line}, Col {cursorPos.column}</span>}
+          {activePath && (
+            <span>{buffers.find((b) => b.relativePath === activePath)?.language.toUpperCase() ?? ''}</span>
+          )}
           <span>Theme: {preferences.theme === 'glass-dark' ? 'Liquid Glass Dark' : 'Liquid Glass Light'}</span>
           <span>Vault: {vaultBackend}</span>
           <span>{activePath ?? 'No file open'}</span>
         </div>
       </footer>
+
+      <QuickOpenModal
+        mode={quickOpenMode}
+        files={workspaceFiles}
+        recentFiles={buffers.map((b) => b.relativePath)}
+        symbols={symbols}
+        activeFile={activePath}
+        onSelectFile={(rel, line) => void openFile(rel, line)}
+        onSelectSymbol={(sym) => activePath && void openFile(activePath, sym.line, sym.column)}
+        onClose={() => setQuickOpenMode(null)}
+      />
 
       <SettingsModal
         open={settingsOpen}

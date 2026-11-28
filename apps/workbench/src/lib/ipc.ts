@@ -3,7 +3,10 @@ import {
   ConnectionTestResult,
   ContextPreview,
   DiagnosticItem,
+  DocumentSymbol,
   FileNode,
+  GitBranchInfo,
+  GitCommitEntry,
   GitRepoState,
   HoverInfo,
   IPC_CHANNELS,
@@ -112,8 +115,22 @@ export const ipc = {
     }),
   deletePath: (workspaceId: string, relativePath: string) =>
     bridge().invoke<void>(IPC_CHANNELS.FS_DELETE_PATH, { workspaceId, relativePath }),
-  searchProject: (workspaceId: string, query: string, caseSensitive = false) =>
-    bridge().invoke<ProjectSearchMatch[]>(IPC_CHANNELS.FS_SEARCH, { workspaceId, query, caseSensitive }),
+  searchProject: (workspaceId: string, query: string, caseSensitive = false, regex = false) =>
+    bridge().invoke<ProjectSearchMatch[]>(IPC_CHANNELS.FS_SEARCH, { workspaceId, query, caseSensitive, regex }),
+  replaceInProject: (
+    workspaceId: string,
+    query: string,
+    replacement: string,
+    caseSensitive = false,
+    regex = false
+  ) =>
+    bridge().invoke<{ filesModified: string[]; totalReplacements: number }>(IPC_CHANNELS.FS_REPLACE, {
+      workspaceId,
+      query,
+      replacement,
+      caseSensitive,
+      regex
+    }),
 
   getDiagnostics: (workspaceId: string, relativePath: string, content?: string) =>
     bridge().invoke<DiagnosticItem[]>(IPC_CHANNELS.LANG_DIAGNOSTICS, { workspaceId, relativePath, content }),
@@ -133,6 +150,23 @@ export const ipc = {
       column,
       content
     }),
+  getSymbols: (workspaceId: string, relativePath: string, content?: string) =>
+    bridge().invoke<DocumentSymbol[]>(IPC_CHANNELS.LANG_SYMBOLS, { workspaceId, relativePath, content }),
+  getReferences: (workspaceId: string, relativePath: string, line: number, column: number, content?: string) =>
+    bridge().invoke<SymbolLocation[]>(IPC_CHANNELS.LANG_REFERENCES, {
+      workspaceId,
+      relativePath,
+      line,
+      column,
+      content
+    }),
+  formatDocument: (workspaceId: string, relativePath: string, content: string, tabSize = 2) =>
+    bridge().invoke<{ formatted: string }>(IPC_CHANNELS.LANG_FORMAT, {
+      workspaceId,
+      relativePath,
+      content,
+      tabSize
+    }),
 
   gitStatus: (workspaceId: string) => bridge().invoke<GitRepoState>(IPC_CHANNELS.GIT_STATUS, { workspaceId }),
   gitDiff: (workspaceId: string, relativePath?: string, staged = false) =>
@@ -143,6 +177,11 @@ export const ipc = {
     bridge().invoke<GitRepoState>(IPC_CHANNELS.GIT_UNSTAGE, { workspaceId, paths }),
   gitCommit: (workspaceId: string, message: string) =>
     bridge().invoke<{ commitHash: string; state: GitRepoState }>(IPC_CHANNELS.GIT_COMMIT, { workspaceId, message }),
+  gitBranches: (workspaceId: string) => bridge().invoke<GitBranchInfo[]>(IPC_CHANNELS.GIT_BRANCHES, { workspaceId }),
+  gitCheckout: (workspaceId: string, branch: string, create = false) =>
+    bridge().invoke<GitRepoState>(IPC_CHANNELS.GIT_CHECKOUT, { workspaceId, branch, create }),
+  gitLog: (workspaceId: string, limit = 15) =>
+    bridge().invoke<GitCommitEntry[]>(IPC_CHANNELS.GIT_LOG, { workspaceId, limit }),
 
   createTerminal: (workspaceId: string, cols: number, rows: number) =>
     bridge().invoke<{ terminalId: string; shell: string }>(IPC_CHANNELS.TERM_CREATE, { workspaceId, cols, rows }),

@@ -3,19 +3,26 @@ import * as monaco from 'monaco-editor';
 import {
   AlertTriangle,
   Check,
+  ChevronRight,
   Columns2,
   FileDiff,
+  Hash,
+  Link2,
   Navigation,
   RotateCcw,
   Save,
+  Sparkles,
+  Wand2,
   X
 } from 'lucide-react';
 import {
   DiagnosticItem,
+  DocumentSymbol,
   EditorBuffer,
   EditorSelection,
   HoverInfo,
   PatchProposal,
+  SymbolLocation,
   ThemeMode,
   WorkspaceSettings
 } from '@hexwright/contracts';
@@ -38,11 +45,24 @@ interface EditorPaneProps {
   fontSize: number;
   tabSize: number;
   wordWrap: boolean;
+  minimap: boolean;
   vimMode: boolean;
   buffers: EditorBuffer[];
   activePath: string | null;
   splitPath: string | null;
   diagnostics: DiagnosticItem[];
+  symbols: DocumentSymbol[];
+  references: SymbolLocation[];
+  inlineEditOpen: boolean;
+  onCloseInlineEdit: () => void;
+  onSubmitInlineEdit: (instruction: string) => Promise<void>;
+  onOpenInlineEdit: () => void;
+  onOpenSymbolOutline: () => void;
+  onFormatDocument: (relativePath: string) => Promise<void>;
+  onFindReferences: (relativePath: string, line: number, column: number) => Promise<void>;
+  onClearReferences: () => void;
+  onJumpToReference: (ref: SymbolLocation) => void;
+  onCursorPositionChange: (pos: { line: number; column: number } | null) => void;
   reviewingProposal: PatchProposal | null;
   conflictReview: ActiveConflictReview | null;
   gitDiffPreview: { title: string; diff: string } | null;
@@ -77,11 +97,24 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   fontSize,
   tabSize,
   wordWrap,
+  minimap,
   vimMode,
   buffers,
   activePath,
   splitPath,
   diagnostics,
+  symbols,
+  references,
+  inlineEditOpen,
+  onCloseInlineEdit,
+  onSubmitInlineEdit,
+  onOpenInlineEdit,
+  onOpenSymbolOutline,
+  onFormatDocument,
+  onFindReferences,
+  onClearReferences,
+  onJumpToReference,
+  onCursorPositionChange,
   reviewingProposal,
   conflictReview,
   gitDiffPreview,
@@ -117,6 +150,9 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   const [selectedProposalFileIdx, setSelectedProposalFileIdx] = useState(0);
   const [hunkAcceptance, setHunkAcceptance] = useState<Record<string, Set<string>>>({});
   const [resolvedConflictDrafts, setResolvedConflictDrafts] = useState<Record<string, string>>({});
+  const [inlinePrompt, setInlinePrompt] = useState('');
+  const [inlineBusy, setInlineBusy] = useState(false);
+  const [cursorLine, setCursorLine] = useState(1);
 
   const activeBuffer = buffers.find((b) => b.relativePath === activePath) ?? null;
   const splitBuffer = splitPath ? buffers.find((b) => b.relativePath === splitPath) ?? null : null;
@@ -155,7 +191,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       language: activeBuffer?.language ?? 'plaintext',
       theme: monacoTheme,
       automaticLayout: true,
-      minimap: { enabled: false },
+      minimap: { enabled: minimap },
       fontSize,
       tabSize,
       wordWrap: wordWrap ? 'on' : 'off',
@@ -173,6 +209,11 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       if (curPath) {
         onChangeBuffer(curPath, ed.getValue());
       }
+    });
+
+    const posSub = ed.onDidChangeCursorPosition((ev) => {
+      setCursorLine(ev.position.lineNumber);
+      onCursorPositionChange({ line: ev.position.lineNumber, column: ev.position.column });
     });
 
     const selSub = ed.onDidChangeCursorSelection(() => {
@@ -204,6 +245,21 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       }
     });
 
+    ed.addCommand(monaco.KeyMod.Shift | monaco.KeyCode.F12, () => {
+      const pos = ed.getPosition();
+      if (activePathRef.current && pos) {
+        void onFindReferences(activePathRef.current, pos.lineNumber, pos.column);
+      }
+    });
+
+    ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyK, () => {
+      onOpenInlineEdit();
+    });
+
+    ed.addCommand(monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyF, () => {
+      if (activePathRef.current) void onFormatDocument(activePathRef.current);
+    });
+
     const hoverProviders = ['typescript', 'javascript'].map((lang) =>
       monaco.languages.registerHoverProvider(lang, {
         provideHover: async (_model, position) => {
@@ -224,6 +280,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
 
     return () => {
       changeSub.dispose();
+      posSub.dispose();
       selSub.dispose();
       for (const hp of hoverProviders) hp.dispose();
       ed.dispose();
@@ -255,9 +312,14 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   // Sync theme and editor options
   useEffect(() => {
     monaco.editor.setTheme(monacoTheme);
-    editorRef.current?.updateOptions({ fontSize, tabSize, wordWrap: wordWrap ? 'on' : 'off' });
+    editorRef.current?.updateOptions({
+      fontSize,
+      tabSize,
+      wordWrap: wordWrap ? 'on' : 'off',
+      minimap: { enabled: minimap }
+    });
     splitEditorRef.current?.updateOptions({ fontSize, tabSize, wordWrap: wordWrap ? 'on' : 'off' });
-  }, [monacoTheme, fontSize, tabSize, wordWrap]);
+  }, [monacoTheme, fontSize, tabSize, wordWrap, minimap]);
 
   // Attach optional Vim controller
   useEffect(() => {
@@ -449,6 +511,15 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
               <button
                 type="button"
                 className="hw-btn"
+                title="Inline Malvek Edit (Ctrl+K)"
+                onClick={onOpenInlineEdit}
+                data-testid="btn-inline-edit"
+              >
+                <Sparkles size={12} style={{ color: 'var(--hw-accent-bright)' }} /> Inline Edit
+              </button>
+              <button
+                type="button"
+                className="hw-btn"
                 title="Go to Definition (F12)"
                 onClick={() => {
                   const pos = editorRef.current?.getPosition();
@@ -456,7 +527,28 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
                 }}
                 data-testid="btn-go-to-definition"
               >
-                <Navigation size={12} /> Go to Def
+                <Navigation size={12} /> Def
+              </button>
+              <button
+                type="button"
+                className="hw-btn"
+                title="Find All References (Shift+F12)"
+                onClick={() => {
+                  const pos = editorRef.current?.getPosition();
+                  if (pos) void onFindReferences(activeBuffer.relativePath, pos.lineNumber, pos.column);
+                }}
+                data-testid="btn-find-references"
+              >
+                <Link2 size={12} /> Refs
+              </button>
+              <button
+                type="button"
+                className="hw-btn"
+                title="Format Document (Shift+Alt+F)"
+                onClick={() => void onFormatDocument(activeBuffer.relativePath)}
+                data-testid="btn-format-document"
+              >
+                <Wand2 size={12} /> Format
               </button>
               <button
                 type="button"
@@ -481,6 +573,142 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
           )}
         </div>
       </div>
+
+      {/* Liquid Glass Breadcrumbs + Active Symbol */}
+      {activeBuffer && !reviewingProposal && !conflictReview && !gitDiffPreview && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            padding: '4px 12px',
+            borderBottom: '1px solid var(--hw-border)',
+            fontSize: 11.5,
+            color: 'var(--hw-text-secondary)',
+            gap: 8
+          }}
+          data-testid="editor-breadcrumbs"
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4, overflow: 'hidden' }}>
+            {activeBuffer.relativePath.split('/').map((seg, i, arr) => (
+              <React.Fragment key={`${seg}-${i}`}>
+                {i > 0 && <ChevronRight size={11} style={{ opacity: 0.6 }} />}
+                <span style={{ color: i === arr.length - 1 ? 'var(--hw-text-primary)' : undefined, fontWeight: i === arr.length - 1 ? 600 : 400 }}>
+                  {seg}
+                </span>
+              </React.Fragment>
+            ))}
+            {(() => {
+              const activeSym = [...symbols]
+                .filter((s) => cursorLine >= s.line && cursorLine <= s.endLine)
+                .sort((a, b) => a.endLine - a.line - (b.endLine - b.line))[0];
+              return activeSym ? (
+                <>
+                  <ChevronRight size={11} style={{ opacity: 0.6 }} />
+                  <button
+                    type="button"
+                    className="hw-badge hw-badge-accent"
+                    style={{ cursor: 'pointer', padding: '1px 6px' }}
+                    onClick={onOpenSymbolOutline}
+                  >
+                    <Hash size={10} /> {activeSym.name}
+                  </button>
+                </>
+              ) : null;
+            })()}
+          </div>
+          <button
+            type="button"
+            className="hw-btn hw-btn-ghost"
+            style={{ height: 22, fontSize: 11, padding: '0 6px' }}
+            onClick={onOpenSymbolOutline}
+            data-testid="btn-symbol-outline"
+          >
+            <Hash size={11} /> Outline ({symbols.length})
+          </button>
+        </div>
+      )}
+
+      {/* Cursor-style Inline Malvek Edit Bar (Ctrl+K) */}
+      {inlineEditOpen && activeBuffer && !reviewingProposal && !conflictReview && (
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (!inlinePrompt.trim() || inlineBusy) return;
+            setInlineBusy(true);
+            try {
+              await onSubmitInlineEdit(inlinePrompt.trim());
+              setInlinePrompt('');
+              onCloseInlineEdit();
+            } finally {
+              setInlineBusy(false);
+            }
+          }}
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            margin: '8px 12px 0',
+            padding: '8px 10px',
+            borderRadius: 12,
+            background: 'var(--hw-glass-elevated)',
+            border: '1px solid var(--hw-accent-border)',
+            boxShadow: 'var(--hw-specular), var(--hw-shadow-glass)'
+          }}
+          data-testid="inline-edit-bar"
+        >
+          <Sparkles size={14} style={{ color: 'var(--hw-accent-bright)', flexShrink: 0 }} />
+          <input
+            className="hw-input"
+            autoFocus
+            placeholder={`Inline edit ${activeBuffer.relativePath} with Malvek (generates reviewable diff)...`}
+            value={inlinePrompt}
+            onChange={(e) => setInlinePrompt(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') onCloseInlineEdit();
+            }}
+            data-testid="input-inline-edit"
+          />
+          <button type="submit" className="hw-btn hw-btn-primary" disabled={inlineBusy || !inlinePrompt.trim()}>
+            {inlineBusy ? 'Generating...' : 'Generate Diff'}
+          </button>
+          <button type="button" className="hw-btn hw-btn-ghost hw-btn-icon" onClick={onCloseInlineEdit} aria-label="Close inline edit">
+            <X size={13} />
+          </button>
+        </form>
+      )}
+
+      {/* Find All References Inline Drawer */}
+      {references.length > 0 && !reviewingProposal && !conflictReview && (
+        <div
+          className="hw-card"
+          style={{ margin: '8px 12px 0', maxHeight: 140, overflow: 'auto' }}
+          data-testid="references-drawer"
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
+            <strong style={{ fontSize: 11.5 }}>References ({references.length})</strong>
+            <button type="button" className="hw-btn hw-btn-ghost hw-btn-icon" style={{ width: 20, height: 20 }} onClick={onClearReferences}>
+              <X size={11} />
+            </button>
+          </div>
+          {references.map((r, i) => (
+            <button
+              key={`${r.relativePath}:${r.line}:${r.column}:${i}`}
+              type="button"
+              className="hw-tree-row"
+              style={{ justifyContent: 'space-between', padding: '4px 6px', fontSize: 11.5 }}
+              onClick={() => onJumpToReference(r)}
+            >
+              <span className="hw-mono" style={{ color: 'var(--hw-accent-bright)', fontWeight: 600 }}>
+                {r.relativePath}:{r.line}:{r.column}
+              </span>
+              <span className="hw-mono" style={{ color: 'var(--hw-text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '65%' }}>
+                {r.preview}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
 
       {/* External Disk Edit Conflict Banner */}
       {activeBuffer?.externalChangeDetected && !reviewingProposal && !conflictReview && (

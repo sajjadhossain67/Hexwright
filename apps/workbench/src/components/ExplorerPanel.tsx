@@ -16,7 +16,7 @@ import {
   Search,
   Trash2
 } from 'lucide-react';
-import { FileNode, GitRepoState, ProjectSearchMatch } from '@hexwright/contracts';
+import { FileNode, GitBranchInfo, GitCommitEntry, GitRepoState, ProjectSearchMatch } from '@hexwright/contracts';
 
 interface ExplorerPanelProps {
   style?: React.CSSProperties;
@@ -25,6 +25,8 @@ interface ExplorerPanelProps {
   activeFile: string | null;
   dirtyFiles: Set<string>;
   gitState: GitRepoState | null;
+  gitBranches: GitBranchInfo[];
+  gitLog: GitCommitEntry[];
   searchResults: ProjectSearchMatch[];
   onOpenFolder: () => void;
   onSelectFile: (relativePath: string, line?: number) => void;
@@ -32,11 +34,13 @@ interface ExplorerPanelProps {
   onCreateEntry: (relativePath: string, isDirectory: boolean) => Promise<void>;
   onRenameEntry: (oldPath: string, newPath: string) => Promise<void>;
   onDeleteEntry: (relativePath: string) => Promise<void>;
-  onSearch: (query: string, caseSensitive: boolean) => Promise<void>;
+  onSearch: (query: string, caseSensitive: boolean, regex: boolean) => Promise<void>;
+  onReplaceAll: (query: string, replacement: string, caseSensitive: boolean, regex: boolean) => Promise<{ filesModified: string[]; totalReplacements: number }>;
   onGitRefresh: () => void;
   onGitStage: (paths: string[]) => Promise<void>;
   onGitUnstage: (paths: string[]) => Promise<void>;
   onGitCommit: (message: string) => Promise<void>;
+  onGitCheckout: (branch: string, create: boolean) => Promise<void>;
   onGitInspectDiff: (relativePath: string, staged: boolean) => Promise<void>;
 }
 
@@ -47,6 +51,8 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({
   activeFile,
   dirtyFiles,
   gitState,
+  gitBranches,
+  gitLog,
   searchResults,
   onOpenFolder,
   onSelectFile,
@@ -55,10 +61,12 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({
   onRenameEntry,
   onDeleteEntry,
   onSearch,
+  onReplaceAll,
   onGitRefresh,
   onGitStage,
   onGitUnstage,
   onGitCommit,
+  onGitCheckout,
   onGitInspectDiff
 }) => {
   const [section, setSection] = useState<'explorer' | 'search' | 'git'>('explorer');
@@ -68,8 +76,12 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
+  const [replaceText, setReplaceText] = useState('');
   const [caseSensitive, setCaseSensitive] = useState(false);
+  const [useRegex, setUseRegex] = useState(false);
+  const [searchFeedback, setSearchFeedback] = useState<string | null>(null);
   const [commitMessage, setCommitMessage] = useState('');
+  const [newBranchName, setNewBranchName] = useState('');
   const [gitBusy, setGitBusy] = useState(false);
   const [gitFeedback, setGitFeedback] = useState<string | null>(null);
 
@@ -101,7 +113,39 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({
   const handleSearchSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!searchQuery.trim()) return;
-    await onSearch(searchQuery.trim(), caseSensitive);
+    setSearchFeedback(null);
+    try {
+      await onSearch(searchQuery.trim(), caseSensitive, useRegex);
+    } catch (err) {
+      setSearchFeedback(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleReplaceAll = async () => {
+    if (!searchQuery.trim()) return;
+    setSearchFeedback(null);
+    try {
+      const res = await onReplaceAll(searchQuery.trim(), replaceText, caseSensitive, useRegex);
+      setSearchFeedback(`Replaced ${res.totalReplacements} occurrence(s) across ${res.filesModified.length} file(s).`);
+      await onSearch(searchQuery.trim(), caseSensitive, useRegex);
+    } catch (err) {
+      setSearchFeedback(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleCheckout = async (branch: string, create = false) => {
+    if (!branch.trim()) return;
+    setGitBusy(true);
+    setGitFeedback(null);
+    try {
+      await onGitCheckout(branch.trim(), create);
+      setNewBranchName('');
+      setGitFeedback(create ? `Created & switched to branch ${branch.trim()}.` : `Switched to branch ${branch.trim()}.`);
+    } catch (err) {
+      setGitFeedback(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setGitBusy(false);
+    }
   };
 
   const handleCommit = async () => {
@@ -361,11 +405,46 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({
                 <Search size={13} />
               </button>
             </div>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--hw-text-secondary)' }}>
-              <input type="checkbox" checked={caseSensitive} onChange={(e) => setCaseSensitive(e.target.checked)} />
-              Case sensitive
-            </label>
+            <div style={{ display: 'flex', gap: 4 }}>
+              <input
+                className="hw-input"
+                placeholder="Replace with..."
+                value={replaceText}
+                onChange={(e) => setReplaceText(e.target.value)}
+                data-testid="input-project-replace"
+              />
+              <button
+                type="button"
+                className="hw-btn"
+                disabled={!searchQuery.trim()}
+                onClick={() => void handleReplaceAll()}
+                data-testid="btn-replace-all"
+              >
+                Replace
+              </button>
+            </div>
+            <div style={{ display: 'flex', gap: 12 }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 11.5, color: 'var(--hw-text-secondary)' }}>
+                <input type="checkbox" checked={caseSensitive} onChange={(e) => setCaseSensitive(e.target.checked)} />
+                Aa
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 11.5, color: 'var(--hw-text-secondary)' }}>
+                <input
+                  type="checkbox"
+                  checked={useRegex}
+                  onChange={(e) => setUseRegex(e.target.checked)}
+                  data-testid="toggle-search-regex"
+                />
+                Regex (.*)
+              </label>
+            </div>
           </form>
+
+          {searchFeedback && (
+            <div className={searchFeedback.startsWith('Error:') ? 'hw-banner-error' : 'hw-card'} style={{ fontSize: 11.5 }}>
+              {searchFeedback}
+            </div>
+          )}
 
           <div style={{ fontSize: 11.5, color: 'var(--hw-text-muted)' }}>
             {searchResults.length} match{searchResults.length === 1 ? '' : 'es'}
@@ -489,6 +568,66 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({
                   </div>
                 ))}
               </div>
+
+              {/* Branches */}
+              <div style={{ borderTop: '1px solid var(--hw-border)', paddingTop: 8 }}>
+                <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--hw-text-secondary)', marginBottom: 4 }}>
+                  BRANCHES ({gitBranches.length})
+                </div>
+                {gitBranches.length > 0 && (
+                  <select
+                    className="hw-select"
+                    style={{ marginBottom: 6, fontSize: 12 }}
+                    aria-label="Switch Git branch"
+                    disabled={gitBusy}
+                    value={gitState.branch ?? ''}
+                    onChange={(e) => void handleCheckout(e.target.value, false)}
+                    data-testid="select-git-branch"
+                  >
+                    {gitBranches.map((b) => (
+                      <option key={b.name} value={b.name}>
+                        {b.current ? `* ${b.name}` : b.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <div style={{ display: 'flex', gap: 4 }}>
+                  <input
+                    className="hw-input"
+                    placeholder="New branch name..."
+                    value={newBranchName}
+                    onChange={(e) => setNewBranchName(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="hw-btn"
+                    disabled={gitBusy || !newBranchName.trim()}
+                    onClick={() => void handleCheckout(newBranchName, true)}
+                  >
+                    Create
+                  </button>
+                </div>
+              </div>
+
+              {/* Recent Commit History */}
+              {gitLog.length > 0 && (
+                <div style={{ borderTop: '1px solid var(--hw-border)', paddingTop: 8 }}>
+                  <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--hw-text-secondary)', marginBottom: 4 }}>
+                    RECENT COMMITS
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    {gitLog.slice(0, 8).map((c) => (
+                      <div key={c.hash} style={{ fontSize: 11.5, padding: '4px 6px', borderRadius: 6, background: 'var(--hw-glass-subtle)' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+                          <span className="hw-mono" style={{ color: 'var(--hw-accent-bright)', fontWeight: 600 }}>{c.hash}</span>
+                          <span style={{ color: 'var(--hw-text-muted)', fontSize: 10.5 }}>{c.relativeDate}</span>
+                        </div>
+                        <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.subject}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </>
           )}
         </div>

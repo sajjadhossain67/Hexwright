@@ -1,10 +1,29 @@
 export function joinEndpointUrl(baseUrl: string, suffixPath: string): string {
-  const trimmedBase = baseUrl.trim().replace(/\/+$/, '');
+  const rawBase = baseUrl.trim();
   const trimmedSuffix = suffixPath.trim().replace(/^\/+/, '');
-  if (!trimmedBase) {
+  if (!rawBase) {
     throw new Error('Base URL is required.');
   }
-  return `${trimmedBase}/${trimmedSuffix}`;
+
+  // Preserve custom path prefixes AND query parameters (e.g. Azure ?api-version=...)
+  const parsed = new URL(rawBase);
+  const cleanPathname = parsed.pathname.replace(/\/+$/, '');
+  const suffixWithSlash = `/${trimmedSuffix}`;
+
+  // Avoid doubling suffix if user pasted the full endpoint URL (e.g. .../chat/completions)
+  if (cleanPathname.toLowerCase().endsWith(suffixWithSlash.toLowerCase())) {
+    parsed.pathname = cleanPathname;
+    return parsed.toString();
+  }
+
+  // If user pasted .../chat/completions and we are requesting models, swap cleanly
+  if (trimmedSuffix === 'models' && cleanPathname.toLowerCase().endsWith('/chat/completions')) {
+    parsed.pathname = `${cleanPathname.slice(0, -'/chat/completions'.length)}/models`;
+    return parsed.toString();
+  }
+
+  parsed.pathname = `${cleanPathname}${suffixWithSlash}`;
+  return parsed.toString();
 }
 
 export function isLoopbackUrl(rawUrl: string): boolean {

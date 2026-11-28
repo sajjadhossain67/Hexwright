@@ -259,10 +259,22 @@ export class WorkspaceFileSystem {
   async searchProject(
     workspaceRoot: string,
     query: string,
-    options?: { caseSensitive?: boolean; maxResults?: number; excludedPaths?: string[] }
+    options?: { caseSensitive?: boolean; regex?: boolean; maxResults?: number; excludedPaths?: string[] }
   ): Promise<ProjectSearchMatch[]> {
-    const maxResults = options?.maxResults ?? 100;
+    const maxResults = options?.maxResults ?? 150;
     const caseSensitive = options?.caseSensitive ?? false;
+    const useRegex = options?.regex ?? false;
+    let compiledRegex: RegExp | null = null;
+    if (useRegex) {
+      try {
+        compiledRegex = new RegExp(query, caseSensitive ? 'g' : 'gi');
+      } catch (err) {
+        throw new HexwrightError(
+          'VALIDATION_ERROR',
+          `Invalid search regular expression "${query}": ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
     const needle = caseSensitive ? query : query.toLowerCase();
     const isIgnored = buildIgnoreMatcher(workspaceRoot, options?.excludedPaths ?? []);
     const matches: ProjectSearchMatch[] = [];
@@ -299,17 +311,32 @@ export class WorkspaceFileSystem {
           const lines = text.split(/\r?\n/);
           for (let i = 0; i < lines.length; i++) {
             const lineText = lines[i] ?? '';
-            const hay = caseSensitive ? lineText : lineText.toLowerCase();
-            const idx = hay.indexOf(needle);
-            if (idx !== -1) {
-              matches.push({
-                relativePath: relPath,
-                line: i + 1,
-                column: idx + 1,
-                lineText: lineText.slice(0, 240),
-                matchText: lineText.slice(idx, idx + query.length)
-              });
-              if (matches.length >= maxResults) return;
+            if (compiledRegex) {
+              compiledRegex.lastIndex = 0;
+              const m = compiledRegex.exec(lineText);
+              if (m && m[0].length > 0) {
+                matches.push({
+                  relativePath: relPath,
+                  line: i + 1,
+                  column: m.index + 1,
+                  lineText: lineText.slice(0, 240),
+                  matchText: m[0]
+                });
+                if (matches.length >= maxResults) return;
+              }
+            } else {
+              const hay = caseSensitive ? lineText : lineText.toLowerCase();
+              const idx = hay.indexOf(needle);
+              if (idx !== -1) {
+                matches.push({
+                  relativePath: relPath,
+                  line: i + 1,
+                  column: idx + 1,
+                  lineText: lineText.slice(0, 240),
+                  matchText: lineText.slice(idx, idx + query.length)
+                });
+                if (matches.length >= maxResults) return;
+              }
             }
           }
         }
@@ -318,6 +345,65 @@ export class WorkspaceFileSystem {
 
     await walk(path.resolve(workspaceRoot));
     return matches;
+  }
+
+  async replaceInProject(
+    workspaceRoot: string,
+    query: string,
+    replacement: string,
+    options?: { caseSensitive?: boolean; regex?: boolean; includePaths?: string[]; excludedPaths?: string[] }
+  ): Promise<{ filesModified: string[]; totalReplacements: number }> {
+    const caseSensitive = options?.caseSensitive ?? false;
+    const useRegex = options?.regex ?? false;
+    let matcher: RegExp;
+    try {
+      const pattern = useRegex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      matcher = new RegExp(pattern, caseSensitive ? 'g' : 'gi');
+    } catch (err) {
+      throw new HexwrightError(
+        'VALIDATION_ERROR',
+        `Invalid replace pattern "${query}": ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+
+    const candidates =
+      options?.includePaths && options.includePaths.length > 0
+        ? options.includePaths.map(normalizeRelativePath)
+        : await this.listAllFiles(workspaceRoot, options?.excludedPaths ?? []);
+
+    const filesModified: string[] = [];
+    let totalReplacements = 0;
+
+    for (const rel of candidates) {
+      const absPath = resolveWorkspacePath(workspaceRoot, rel);
+      let stat;
+      try {
+        stat = await fs.stat(absPath);
+      } catch {
+        continue;
+      }
+      if (!stat.isFile() || stat.size > MAX_SEARCH_FILE_BYTES) continue;
+      const rawBuf = await fs.readFile(absPath);
+      if (rawBuf.subarray(0, 2048).includes(0)) continue;
+      const original = rawBuf.toString('utf8');
+      let fileCount = 0;
+      const updated = original.replace(matcher, (...args) => {
+        fileCount++;
+        if (useRegex) {
+          // Support $1, $2 capture groups cleanly via single-match replace
+          const matched = String(args[0] ?? '');
+          return matched.replace(new RegExp(query, caseSensitive ? '' : 'i'), replacement);
+        }
+        return replacement;
+      });
+      if (fileCount > 0 && updated !== original) {
+        await this.writeFile(workspaceRoot, rel, updated, { force: true });
+        filesModified.push(rel);
+        totalReplacements += fileCount;
+      }
+    }
+
+    return { filesModified, totalReplacements };
   }
 
   async listAllFiles(workspaceRoot: string, excludedPaths: string[] = []): Promise<string[]> {

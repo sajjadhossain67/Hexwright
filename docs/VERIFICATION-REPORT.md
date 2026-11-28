@@ -24,13 +24,14 @@ Command executed:
 ```powershell
 npm run build; npm test
 ```
-Observed result: **4 test files passed, 20 / 20 tests passed (7.20s)**, strict TypeScript build (`tsc`) and Vite offline renderer bundle (2,685 modules, Monaco workers + xterm.js bundled locally with zero CDN calls) exited `0`.
+Observed result: **4 test files passed, 21 / 21 tests passed (8.28s)**, strict TypeScript build (`tsc`) and Vite offline renderer bundle (2,686 modules, Monaco workers + xterm.js bundled locally with zero CDN calls) exited `0`.
 
 | Acceptance Area | Verification Check | Suite / Test | Observed Result |
 |---|---|---|---|
 | **Editor & FS Sandbox** | Reject path traversal outside workspace root (`PATH_OUTSIDE_WORKSPACE`); read/write Windows paths with spaces & Unicode (`café résumé/hello world.ts`); external disk edit to dirty buffer returns `FILE_CONFLICT` | `tests/runtime.test.ts` | **PASS** (17ms) |
-| **TS/JS Language Tooling** | Syntactic & semantic TypeScript diagnostics, Hover type info, and cross-file Go to Definition (`src/main.ts` → `src/math.ts:2`) | `tests/runtime.test.ts` | **PASS** (1,459ms) |
-| **Git & Non-Git Folders** | Folder without `.git` reports `isGitRepo: false` cleanly; Git repo stages `a.txt` and commits it while `b.txt` remains unstaged | `tests/runtime.test.ts` | **PASS** (2,155ms) |
+| **Regex Search & Replace** | Project-wide regex search (`foo\\d+`), capture-group replace (`item_$1`), and safe `VALIDATION_ERROR` on invalid regex (`[unclosed`) | `tests/runtime.test.ts` | **PASS** (31ms) |
+| **TS/JS Language Tooling** | Syntactic & semantic TypeScript diagnostics, Hover type info, cross-file Go to Definition (`src/main.ts` → `src/math.ts:2`), Document Symbol Outline (`getDocumentSymbols`), Find All References (`getReferences`), and Format Document (`formatDocument`) | `tests/runtime.test.ts` | **PASS** (1,617ms) |
+| **Git & Non-Git Folders** | Folder without `.git` reports `isGitRepo: false` cleanly; Git repo stages `a.txt` and commits it while `b.txt` remains unstaged; Git branch listing, create/checkout (`feature/top5`), invalid branch rejection, and commit log (`getLog`) | `tests/runtime.test.ts` | **PASS** (2,370ms) |
 | **Interactive Terminal** | Real ConPTY PowerShell spawn (`@lydell/node-pty`), resize (`110x30`), interactive command output (`HEXWRIGHT_PTY_ALIVE`) | `tests/runtime.test.ts` | **PASS** (792ms) |
 | **Isolated Task Runner** | Env allowlist hides `OPENAI_API_KEY`; `HEXWRIGHT_NETWORK_DISABLED=1`; captures real exit codes (`0` and `3`); cancels running child process cleanly | `tests/runtime.test.ts` | **PASS** (588ms) |
 | **Provider Compatibility** | Custom URL prefix preservation (`/custom/prefix/v1/chat/completions`), OpenAI streaming & non-streaming, streamed tool calls, missing `/models` fallback, unknown usage reporting, invalid key `PROVIDER_AUTH_ERROR`, pre-response transient 503 retry, mid-stream disconnect `PROVIDER_STREAM_INTERRUPTED` preserving partial output, Anthropic Messages streaming & `tool_use`, custom third-party wire protocol adapter, strict `OFFLINE_BLOCKED`, text-only patch parser | `tests/providers.test.ts` | **PASS** (10/10, 488ms) |
@@ -54,14 +55,16 @@ Verified inside the live desktop window:
 3. Opened **Settings → Models & Providers**, added a local server profile, ran synthetic **Test Connection** (`Connection verified`).
 4. Ran **Ask** mode about `applyDiscount`, received streamed explanation with clickable `src/pricing.mjs:4-6` citation pill.
 5. Ran **Build** mode, reviewed the side-by-side Monaco DiffEditor & hunk selector (`Hunk #1 (L2→L2)`), clicked **Apply Selected Hunks**, verified the fix was written to disk while preserving `TAX_REGION = "US-KEEP"`.
-6. Toggled theme from **Liquid Glass Dark** to **Liquid Glass Light** (`data-theme="glass-light"`), verified instant visual switch across chrome, Monaco DiffEditor, and xterm.js terminal.
-7. Clicked **Undo Agent Patch**, verified `src/pricing.mjs` reverted to `subtotal + subtotal` while preserving `TAX_REGION = "US-KEEP"`.
-8. Opened and dismissed the **Command Palette**.
+6. Executed `node test.mjs` from the **Agent Task Output** panel inside the packaged desktop UI and observed `DESKTOP_E2E_TEST_PASSED` and `PASSED (exit 0)`.
+7. Toggled theme from **Liquid Glass Dark** to **Liquid Glass Light** (`data-theme="glass-light"`), verified instant visual switch across chrome, Monaco DiffEditor, and xterm.js terminal.
+8. Clicked **Undo Agent Patch**, verified `src/pricing.mjs` reverted to `subtotal + subtotal` while preserving `TAX_REGION = "US-KEEP"`.
+9. Verified the **Git** sidebar cleanly displays non-Git folder state (`No Git metadata`), verified **Settings → Appearance & General** displays both Liquid Glass theme cards, and verified **Quick Open (`Ctrl+P`)**, **Symbol Outline (`Ctrl+Shift+O`)** listing `applyDiscount`, **Breadcrumbs**, **Inline Edit Bar (`Ctrl+K`)**, **Multi-Terminal Tabs (`Shell 1` + `Shell 2`)**, and **Command Palette (`Ctrl+Shift+P`)**.
 
 Visual evidence captured during packaged desktop run:
 - `docs/screenshots/hexwright-glass-dark.png` (Liquid Glass Dark workbench + Monaco + Malvek + ConPTY terminal)
 - `docs/screenshots/hexwright-diff-review-dark.png` (Liquid Glass Dark Patch & Hunk Diff Review)
-- `docs/screenshots/hexwright-glass-light.png` (Liquid Glass Light Diff Review + Undo + light terminal)
+- `docs/screenshots/hexwright-glass-light.png` (Liquid Glass Light Diff Review + Agent Task Output `PASSED (exit 0)` + Undo)
+- `docs/screenshots/hexwright-settings-glass-light.png` (Liquid Glass Light Settings Sheet + Theme Cards)
 
 ### Visible Before/After Diff from Regression Fixture
 

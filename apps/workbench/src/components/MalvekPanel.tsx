@@ -54,6 +54,7 @@ interface MalvekPanelProps {
   streamingText: string;
   selection: EditorSelection | null;
   contextPreview: ContextPreview | null;
+  workspaceFiles: string[];
   pinnedFiles: string[];
   excludedFiles: string[];
   onTogglePinFile: (relPath: string) => void;
@@ -97,6 +98,7 @@ export const MalvekPanel: React.FC<MalvekPanelProps> = ({
   streamingText,
   selection,
   contextPreview,
+  workspaceFiles,
   pinnedFiles,
   excludedFiles,
   onTogglePinFile,
@@ -582,15 +584,46 @@ export const MalvekPanel: React.FC<MalvekPanelProps> = ({
           </div>
         )}
 
+        {/* @file Mention Autocomplete Dropdown */}
+        {(() => {
+          const match = /(?:^|\s)@([^\s]*)$/.exec(prompt);
+          if (!match || workspaceFiles.length === 0) return null;
+          const q = (match[1] ?? '').toLowerCase();
+          const suggestions = workspaceFiles.filter((f) => f.toLowerCase().includes(q)).slice(0, 6);
+          if (suggestions.length === 0) return null;
+          return (
+            <div className="hw-card" style={{ margin: 0, padding: 6 }} data-testid="mention-autocomplete">
+              <div style={{ fontSize: 10.5, color: 'var(--hw-text-muted)', marginBottom: 4 }}>
+                Attach & Pin File (@mention)
+              </div>
+              {suggestions.map((rel) => (
+                <button
+                  key={rel}
+                  type="button"
+                  className="hw-tree-row hw-mono"
+                  style={{ padding: '4px 8px', fontSize: 11.5 }}
+                  onClick={() => {
+                    const replaced = prompt.replace(/@([^\s]*)$/, `@${rel} `);
+                    onPromptChange(replaced);
+                    if (!pinnedFiles.includes(rel)) onTogglePinFile(rel);
+                  }}
+                >
+                  @{rel}
+                </button>
+              ))}
+            </div>
+          );
+        })()}
+
         <textarea
           className="hw-textarea"
           rows={3}
           placeholder={
             mode === 'ask'
-              ? `Ask ${agentName} about the selected code...`
+              ? `Ask ${agentName} about the selected code (type @file to pin)...`
               : mode === 'plan'
-                ? `Ask ${agentName} to plan a multi-file change...`
-                : `Tell ${agentName} what bug to fix or feature to build...`
+                ? `Ask ${agentName} to plan a multi-file change (type @file to pin)...`
+                : `Tell ${agentName} what bug to fix or feature to build (type @file to pin)...`
           }
           value={prompt}
           onChange={(e) => onPromptChange(e.target.value)}

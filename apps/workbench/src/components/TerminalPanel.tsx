@@ -1,9 +1,17 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Terminal as XTerm } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
-import { AlertCircle, Play, Plus, Square, Terminal as TerminalIcon, Trash2 } from 'lucide-react';
+import { AlertCircle, Play, Plus, Square, Terminal as TerminalIcon, X } from 'lucide-react';
 import { DiagnosticItem, NamedTask, TaskExecutionResult, ThemeMode } from '@hexwright/contracts';
 import { ipc } from '../lib/ipc';
+
+interface TerminalTab {
+  id: string;
+  label: string;
+  xterm: XTerm;
+  fit: FitAddon;
+  container: HTMLDivElement;
+}
 
 interface TerminalPanelProps {
   style?: React.CSSProperties;
@@ -31,13 +39,14 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   terminalEventStreamRef
 }) => {
   const [tab, setTab] = useState<'terminal' | 'tasks' | 'problems'>('terminal');
-  const [terminalId, setTerminalId] = useState<string | null>(null);
+  const [terminals, setTerminals] = useState<Array<{ id: string; label: string }>>([]);
+  const [activeTermId, setActiveTermId] = useState<string | null>(null);
   const [customCmd, setCustomCmd] = useState('');
-  const mountRef = useRef<HTMLDivElement | null>(null);
-  const xtermRef = useRef<XTerm | null>(null);
-  const fitRef = useRef<FitAddon | null>(null);
-  const termIdRef = useRef<string | null>(null);
-  termIdRef.current = terminalId;
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const instancesRef = useRef<Map<string, TerminalTab>>(new Map());
+  const counterRef = useRef(0);
+  const activeTermIdRef = useRef<string | null>(null);
+  activeTermIdRef.current = activeTermId;
 
   const getTermTheme = (t: ThemeMode) =>
     t === 'glass-light'
@@ -56,9 +65,8 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
 
   useEffect(() => {
     terminalEventStreamRef.current = (id: string, data: string) => {
-      if (id === termIdRef.current) {
-        xtermRef.current?.write(data);
-      }
+      const inst = instancesRef.current.get(id);
+      inst?.xterm.write(data);
     };
     return () => {
       terminalEventStreamRef.current = null;
@@ -66,74 +74,109 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   }, [terminalEventStreamRef]);
 
   useEffect(() => {
-    if (xtermRef.current) {
-      xtermRef.current.options.theme = getTermTheme(theme);
+    const palette = getTermTheme(theme);
+    for (const inst of instancesRef.current.values()) {
+      inst.xterm.options.theme = palette;
     }
   }, [theme]);
 
-  const startNewTerminal = async () => {
-    if (!workspaceId) return;
-    if (termIdRef.current) {
-      await ipc.killTerminal(termIdRef.current).catch(() => {});
+  const showActiveContainer = (targetId: string | null) => {
+    if (!hostRef.current) return;
+    for (const [id, inst] of instancesRef.current.entries()) {
+      inst.container.style.display = id === targetId ? 'block' : 'none';
+      if (id === targetId) {
+        try {
+          inst.fit.fit();
+          void ipc.resizeTerminal(id, inst.xterm.cols, inst.xterm.rows);
+        } catch {
+          // ignore before layout
+        }
+      }
     }
-    xtermRef.current?.dispose();
+  };
 
-    const term = new XTerm({
+  useEffect(() => {
+    if (tab === 'terminal') {
+      showActiveContainer(activeTermId);
+    }
+  }, [activeTermId, tab]);
+
+  const createNewTerminalTab = async () => {
+    if (!workspaceId || !hostRef.current) return;
+    counterRef.current += 1;
+    const label = `Shell ${counterRef.current}`;
+
+    const container = document.createElement('div');
+    container.style.width = '100%';
+    container.style.height = '100%';
+    container.style.display = 'block';
+    hostRef.current.appendChild(container);
+
+    const xterm = new XTerm({
       fontSize: 12.5,
       fontFamily: "'Cascadia Code', 'JetBrains Mono', Consolas, monospace",
       cursorBlink: true,
       theme: getTermTheme(theme)
     });
     const fit = new FitAddon();
-    term.loadAddon(fit);
-    xtermRef.current = term;
-    fitRef.current = fit;
+    xterm.loadAddon(fit);
+    xterm.open(container);
+    fit.fit();
 
-    if (mountRef.current) {
-      mountRef.current.innerHTML = '';
-      term.open(mountRef.current);
-      fit.fit();
-    }
-
-    const cols = Math.max(40, term.cols || 90);
-    const rows = Math.max(8, term.rows || 14);
+    const cols = Math.max(40, xterm.cols || 90);
+    const rows = Math.max(8, xterm.rows || 14);
     const created = await ipc.createTerminal(workspaceId, cols, rows);
-    setTerminalId(created.terminalId);
 
-    term.onData((data) => {
+    instancesRef.current.set(created.terminalId, { id: created.terminalId, label, xterm, fit, container });
+    xterm.onData((data) => {
       void ipc.writeTerminal(created.terminalId, data);
+    });
+
+    setTerminals((prev) => [...prev, { id: created.terminalId, label }]);
+    setActiveTermId(created.terminalId);
+    showActiveContainer(created.terminalId);
+  };
+
+  const closeTerminalTab = async (id: string) => {
+    const inst = instancesRef.current.get(id);
+    if (inst) {
+      inst.xterm.dispose();
+      inst.container.remove();
+      instancesRef.current.delete(id);
+    }
+    await ipc.killTerminal(id).catch(() => {});
+    setTerminals((prev) => {
+      const next = prev.filter((t) => t.id !== id);
+      if (activeTermIdRef.current === id) {
+        setActiveTermId(next[next.length - 1]?.id ?? null);
+      }
+      return next;
     });
   };
 
   useEffect(() => {
-    if (!mountRef.current) return;
+    if (!hostRef.current) return;
     const obs = new ResizeObserver(() => {
-      if (!fitRef.current || !xtermRef.current) return;
+      const id = activeTermIdRef.current;
+      if (!id) return;
+      const inst = instancesRef.current.get(id);
+      if (!inst) return;
       try {
-        fitRef.current.fit();
-        if (termIdRef.current) {
-          void ipc.resizeTerminal(termIdRef.current, xtermRef.current.cols, xtermRef.current.rows);
-        }
+        inst.fit.fit();
+        void ipc.resizeTerminal(id, inst.xterm.cols, inst.xterm.rows);
       } catch {
         // ignore resize before open
       }
     });
-    obs.observe(mountRef.current);
+    obs.observe(hostRef.current);
     return () => obs.disconnect();
   }, []);
 
   useEffect(() => {
-    if (workspaceId && tab === 'terminal' && !termIdRef.current) {
-      void startNewTerminal();
+    if (workspaceId && tab === 'terminal' && instancesRef.current.size === 0) {
+      void createNewTerminalTab();
     }
   }, [workspaceId, tab]);
-
-  const killCurrentTerminal = async () => {
-    if (!terminalId) return;
-    await ipc.killTerminal(terminalId).catch(() => {});
-    setTerminalId(null);
-    xtermRef.current?.writeln('\r\n[Terminal closed]');
-  };
 
   const handleRunCustom = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -155,7 +198,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
             data-testid="bottom-tab-terminal"
           >
             <TerminalIcon size={12} style={{ marginRight: 4, verticalAlign: '-2px' }} />
-            Developer Terminal
+            Developer Terminal ({terminals.length})
           </button>
           <button
             type="button"
@@ -179,23 +222,47 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
           </button>
         </div>
 
-        <div style={{ display: 'flex', gap: 6 }}>
+        <div style={{ display: 'flex', gap: 4, alignItems: 'center', overflowX: 'auto' }}>
           {tab === 'terminal' && workspaceId && (
             <>
-              <button type="button" className="hw-btn" onClick={() => void startNewTerminal()} data-testid="btn-new-terminal">
-                <Plus size={12} /> Restart Shell
+              {terminals.map((t) => (
+                <div
+                  key={t.id}
+                  className={`hw-tab ${activeTermId === t.id ? 'active' : ''}`}
+                  style={{ height: 24, fontSize: 11.5 }}
+                  onClick={() => setActiveTermId(t.id)}
+                  data-testid={`term-tab-${t.label}`}
+                >
+                  <span>{t.label}</span>
+                  <button
+                    type="button"
+                    className="hw-btn hw-btn-ghost hw-btn-icon"
+                    style={{ width: 15, height: 15 }}
+                    aria-label={`Close ${t.label}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void closeTerminalTab(t.id);
+                    }}
+                  >
+                    <X size={10} />
+                  </button>
+                </div>
+              ))}
+              <button
+                type="button"
+                className="hw-btn"
+                style={{ height: 24, fontSize: 11.5 }}
+                onClick={() => void createNewTerminalTab()}
+                data-testid="btn-new-terminal"
+              >
+                <Plus size={12} /> New Shell
               </button>
-              {terminalId && (
-                <button type="button" className="hw-btn hw-btn-icon" aria-label="Kill terminal" onClick={() => void killCurrentTerminal()}>
-                  <Trash2 size={12} />
-                </button>
-              )}
             </>
           )}
         </div>
       </div>
 
-      {/* Developer Interactive Terminal (kept mounted to preserve session!) */}
+      {/* Multi-Terminal Host (stays mounted to preserve every open PTY session) */}
       <div
         style={{
           flex: 1,
@@ -209,11 +276,11 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
         {!workspaceId ? (
           <div style={{ padding: 12, color: 'var(--hw-text-muted)' }}>Open a workspace folder to start an interactive terminal.</div>
         ) : (
-          <div ref={mountRef} style={{ flex: 1, minHeight: 0, width: '100%' }} data-testid="xterm-container" />
+          <div ref={hostRef} style={{ flex: 1, minHeight: 0, width: '100%' }} data-testid="xterm-container" />
         )}
       </div>
 
-      {/* Agent Task Output (completely isolated from Developer Terminal) */}
+      {/* Agent Task Output (isolated from Developer Terminal) */}
       {tab === 'tasks' && (
         <div className="hw-scroll" style={{ padding: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
           <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>

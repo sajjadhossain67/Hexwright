@@ -56,6 +56,28 @@ const server = http.createServer(async (req, res) => {
   const raw = Buffer.concat(chunks).toString('utf8');
   const body = raw ? JSON.parse(raw) : {};
 
+  if (req.url?.startsWith('/custom-auth/v1/')) {
+    if (
+      req.headers['authorization'] !== 'Bearer sk-custom-e2e-key-12345' ||
+      req.headers['x-gateway-secret'] !== 'gw-secret-999'
+    ) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'Missing required API key or secret header' } }));
+      return;
+    }
+    if (req.url.endsWith('/models')) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'no discovery' }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'CUSTOM_AUTH_OK' } }] })}\n\n`);
+    res.write(`data: ${JSON.stringify({ choices: [{ finish_reason: 'stop', delta: {} }] })}\n\n`);
+    res.write('data: [DONE]\n\n');
+    res.end();
+    return;
+  }
+
   if (req.url?.endsWith('/models')) {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ data: [{ id: 'hex-e2e-coder' }] }));
@@ -169,6 +191,31 @@ try {
   // Configure local server provider in Settings -> Models & Test Connection
   await page.click('[data-testid="btn-open-settings"]');
   await page.waitForSelector('[data-testid="settings-modal"]');
+  // Verify adding ANY Custom Provider with API Key + Custom Prefix + Secret Header,
+  // saving it in OS vault, editing without re-entering secrets, and passing Test Connection!
+  await page.click('[data-testid="preset-provider-custom"]');
+  await page.fill('[data-testid="input-provider-name"]', 'Private Gateway');
+  await page.fill('[data-testid="input-provider-baseurl"]', `http://127.0.0.1:${port}/custom-auth/v1`);
+  await page.fill('[data-testid="input-provider-model"]', 'my-custom-model-v2');
+  await page.fill('[data-testid="input-provider-apikey"]', 'sk-custom-e2e-key-12345');
+  await page.click('[data-testid="btn-add-header"]');
+  await page.fill('[data-testid="input-header-name-0"]', 'X-Gateway-Secret');
+  await page.fill('[data-testid="input-header-value-0"]', 'gw-secret-999');
+  await page.check('[data-testid="toggle-header-secret-0"]');
+  await page.click('[data-testid="btn-save-provider"]');
+  await page.waitForSelector('[data-testid="badge-apikey-stored"]', { timeout: 5000 });
+
+  // Rename profile WITHOUT re-typing API key or secret header, re-save, then Test Connection
+  await page.fill('[data-testid="input-provider-name"]', 'Private Gateway Verified');
+  await page.click('[data-testid="btn-save-provider"]');
+  await page.click('[data-testid="btn-test-selected-provider"]');
+  await page.waitForFunction(
+    () => (document.querySelector('[data-testid="provider-test-result"]')?.textContent || '').includes('CUSTOM_AUTH_OK'),
+    null,
+    { timeout: 10000 }
+  );
+
+  // Also configure local server provider for the rest of the coding workflow
   await page.click('[data-testid="btn-add-provider"]');
   await page.fill('[data-testid="input-provider-name"]', 'Local E2E Model');
   await page.selectOption('[data-testid="select-provider-protocol"]', 'local-server');
@@ -181,6 +228,15 @@ try {
   const testText = await page.textContent('[data-testid="provider-test-result"]');
   assert.ok(testText?.includes('Connection verified'), `Expected verified connection, got: ${testText}`);
   await page.click('[data-testid="btn-close-settings"]');
+
+  // Switch active provider in Malvek to Local E2E Model (proves instant provider switching!)
+  const localOptionValue = await page.evaluate(() => {
+    const sel = document.querySelector('[data-testid="select-agent-provider"]');
+    const opt = [...(sel?.querySelectorAll('option') || [])].find((o) => o.textContent?.includes('Local E2E Model'));
+    return opt?.getAttribute('value') || '';
+  });
+  assert.ok(localOptionValue, 'Expected Local E2E Model option in provider selector');
+  await page.selectOption('[data-testid="select-agent-provider"]', localOptionValue);
 
   // Ask Malvek about code in Ask mode
   await page.click('[data-testid="agent-mode-ask"]');
@@ -261,7 +317,27 @@ try {
   await page.screenshot({ path: path.join(screenshotDir, 'hexwright-settings-glass-light.png') });
   await page.click('[data-testid="btn-close-settings"]');
 
-  // Verify Command Palette opens
+  // Switch back to pricing.mjs editor tab and verify Quick Open (Ctrl+P), Symbol Outline (Ctrl+Shift+O), Breadcrumbs, Inline Edit (Ctrl+K), Multi-Terminal, and Command Palette
+  await page.click('[data-testid="editor-tab-src/pricing.mjs"]');
+  await page.waitForSelector('[data-testid="editor-breadcrumbs"]');
+  await page.click('[data-testid="btn-quick-open"]');
+  await page.waitForSelector('[data-testid="quick-open-modal"]');
+  await page.fill('[data-testid="input-quick-open"]', 'test.mjs');
+  await page.keyboard.press('Escape');
+
+  await page.click('[data-testid="btn-symbol-outline"]');
+  await page.waitForSelector('[data-testid="symbol-outline-modal"]');
+  await page.waitForFunction(() => document.body.innerText.includes('applyDiscount'), null, { timeout: 5000 });
+  await page.keyboard.press('Escape');
+
+  await page.click('[data-testid="btn-inline-edit"]');
+  await page.waitForSelector('[data-testid="inline-edit-bar"]');
+  await page.keyboard.press('Escape');
+
+  await page.click('[data-testid="bottom-tab-terminal"]');
+  await page.click('[data-testid="btn-new-terminal"]');
+  await page.waitForSelector('[data-testid="term-tab-Shell 2"]', { timeout: 8000 });
+
   await page.click('[data-testid="btn-command-palette"]');
   await page.waitForSelector('[data-testid="command-palette"]');
   await page.keyboard.press('Escape');

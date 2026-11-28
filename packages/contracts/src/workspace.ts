@@ -80,6 +80,30 @@ export const HoverInfoSchema = z.object({
 });
 export type HoverInfo = z.infer<typeof HoverInfoSchema>;
 
+export const DocumentSymbolSchema = z.object({
+  name: z.string(),
+  kind: z.string(),
+  line: z.number().int().min(1),
+  column: z.number().int().min(1),
+  endLine: z.number().int().min(1),
+  containerName: z.string().optional()
+});
+export type DocumentSymbol = z.infer<typeof DocumentSymbolSchema>;
+
+export const GitBranchInfoSchema = z.object({
+  name: z.string(),
+  current: z.boolean()
+});
+export type GitBranchInfo = z.infer<typeof GitBranchInfoSchema>;
+
+export const GitCommitEntrySchema = z.object({
+  hash: z.string(),
+  author: z.string(),
+  relativeDate: z.string(),
+  subject: z.string()
+});
+export type GitCommitEntry = z.infer<typeof GitCommitEntrySchema>;
+
 export const GitFileStatusSchema = z.object({
   relativePath: z.string(),
   indexStatus: z.string(),

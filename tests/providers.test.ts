@@ -186,12 +186,24 @@ describe('Provider adapters conformance', () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
-  it('preserves custom URL prefixes accurately', () => {
+  it('preserves custom URL prefixes, Azure-style query strings, and avoids doubling full endpoint paths', () => {
     expect(joinEndpointUrl('https://gw.corp.io/ai/team-a/v1', 'chat/completions')).toBe(
       'https://gw.corp.io/ai/team-a/v1/chat/completions'
     );
     expect(joinEndpointUrl('https://gw.corp.io/ai/team-a/v1/', '/models')).toBe(
       'https://gw.corp.io/ai/team-a/v1/models'
+    );
+    expect(
+      joinEndpointUrl(
+        'https://my-res.openai.azure.com/openai/deployments/gpt4?api-version=2024-10-21',
+        'chat/completions'
+      )
+    ).toBe('https://my-res.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-10-21');
+    expect(joinEndpointUrl('https://openrouter.ai/api/v1/chat/completions', 'chat/completions')).toBe(
+      'https://openrouter.ai/api/v1/chat/completions'
+    );
+    expect(joinEndpointUrl('https://openrouter.ai/api/v1/chat/completions', 'models')).toBe(
+      'https://openrouter.ai/api/v1/models'
     );
   });
 

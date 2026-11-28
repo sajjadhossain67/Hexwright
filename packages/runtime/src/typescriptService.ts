@@ -1,7 +1,7 @@
 import fsSync from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
-import { DiagnosticItem, HoverInfo, SymbolLocation } from '@hexwright/contracts';
+import { DiagnosticItem, DocumentSymbol, HoverInfo, SymbolLocation } from '@hexwright/contracts';
 import { normalizeRelativePath, resolveWorkspacePath } from './filesystem.js';
 
 interface WorkspaceTsContext {
@@ -249,6 +249,132 @@ export class TypeScriptLanguageRuntime {
       contents: ts.displayPartsToString(info.displayParts),
       documentation: ts.displayPartsToString(info.documentation) || undefined
     };
+  }
+
+  getDocumentSymbols(workspaceRoot: string, relativePath: string, content?: string): DocumentSymbol[] {
+    const absFile = resolveWorkspacePath(workspaceRoot, relativePath);
+    if (!TS_EXTENSIONS.has(path.extname(absFile).toLowerCase())) return [];
+    const ctx = this.getOrCreateContext(workspaceRoot);
+    this.applyDirtyContent(ctx, absFile, content);
+
+    const program = ctx.service.getProgram();
+    const sf = program?.getSourceFile(absFile);
+    if (!sf) return [];
+
+    const navTree = ctx.service.getNavigationTree(absFile);
+    const out: DocumentSymbol[] = [];
+
+    const visit = (node: ts.NavigationTree, container?: string) => {
+      if (node.text && node.text !== '<global>' && node.spans[0]) {
+        const span = node.spans[0];
+        const start = sf.getLineAndCharacterOfPosition(span.start);
+        const end = sf.getLineAndCharacterOfPosition(span.start + span.length);
+        out.push({
+          name: node.text,
+          kind: node.kind,
+          line: start.line + 1,
+          column: start.character + 1,
+          endLine: end.line + 1,
+          containerName: container
+        });
+      }
+      const nextContainer = node.text && node.text !== '<global>' ? node.text : container;
+      for (const child of node.childItems ?? []) {
+        visit(child, nextContainer);
+      }
+    };
+
+    visit(navTree);
+    return out;
+  }
+
+  getReferences(
+    workspaceRoot: string,
+    relativePath: string,
+    line: number,
+    column: number,
+    content?: string
+  ): SymbolLocation[] {
+    const absFile = resolveWorkspacePath(workspaceRoot, relativePath);
+    if (!TS_EXTENSIONS.has(path.extname(absFile).toLowerCase())) return [];
+    const ctx = this.getOrCreateContext(workspaceRoot);
+    this.applyDirtyContent(ctx, absFile, content);
+
+    const program = ctx.service.getProgram();
+    const sf = program?.getSourceFile(absFile);
+    if (!sf) return [];
+
+    const position = sf.getPositionOfLineAndCharacter(Math.max(0, line - 1), Math.max(0, column - 1));
+    const refs = ctx.service.findReferences(absFile, position);
+    if (!refs) return [];
+
+    const results: SymbolLocation[] = [];
+    const seen = new Set<string>();
+    for (const group of refs) {
+      for (const ref of group.references) {
+        const targetAbs = path.resolve(ref.fileName);
+        const rel = path.relative(ctx.rootPath, targetAbs);
+        if (rel.startsWith('..') || path.isAbsolute(rel)) continue;
+        const targetSf = program?.getSourceFile(targetAbs);
+        if (!targetSf) continue;
+        const start = targetSf.getLineAndCharacterOfPosition(ref.textSpan.start);
+        const end = targetSf.getLineAndCharacterOfPosition(ref.textSpan.start + ref.textSpan.length);
+        const normRel = normalizeRelativePath(rel);
+        const key = `${normRel}:${start.line}:${start.character}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const lineText = targetSf.text.split(/\r?\n/)[start.line] ?? '';
+        results.push({
+          relativePath: normRel,
+          line: start.line + 1,
+          column: start.character + 1,
+          endLine: end.line + 1,
+          endColumn: end.character + 1,
+          preview: lineText.trim()
+        });
+      }
+    }
+    return results;
+  }
+
+  formatDocument(workspaceRoot: string, relativePath: string, content: string, tabSize = 2): string {
+    const absFile = resolveWorkspacePath(workspaceRoot, relativePath);
+    const ext = path.extname(absFile).toLowerCase();
+    if (ext === '.json') {
+      try {
+        return JSON.stringify(JSON.parse(content), null, tabSize) + '\n';
+      } catch {
+        return content;
+      }
+    }
+    if (!TS_EXTENSIONS.has(ext)) return content;
+
+    const ctx = this.getOrCreateContext(workspaceRoot);
+    this.applyDirtyContent(ctx, absFile, content);
+    const edits = ctx.service.getFormattingEditsForDocument(absFile, {
+      indentSize: tabSize,
+      tabSize,
+      convertTabsToSpaces: true,
+      newLineCharacter: '\n',
+      indentStyle: ts.IndentStyle.Smart,
+      insertSpaceAfterCommaDelimiter: true,
+      insertSpaceAfterSemicolonInForStatements: true,
+      insertSpaceBeforeAndAfterBinaryOperators: true,
+      insertSpaceAfterKeywordsInControlFlowStatements: true,
+      insertSpaceAfterFunctionKeywordForAnonymousFunctions: true,
+      placeOpenBraceOnNewLineForFunctions: false,
+      placeOpenBraceOnNewLineForControlBlocks: false
+    });
+
+    if (!edits || edits.length === 0) return content;
+    let formatted = content;
+    for (const edit of [...edits].sort((a, b) => b.span.start - a.span.start)) {
+      formatted =
+        formatted.slice(0, edit.span.start) +
+        edit.newText +
+        formatted.slice(edit.span.start + edit.span.length);
+    }
+    return formatted;
   }
 
   disposeWorkspace(workspaceRoot: string): void {

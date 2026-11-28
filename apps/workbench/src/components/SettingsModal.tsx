@@ -3,6 +3,8 @@ import {
   CheckCircle2,
   Cpu,
   Download,
+  Eye,
+  EyeOff,
   FolderOpen,
   KeyRound,
   Moon,
@@ -42,6 +44,51 @@ interface SettingsModalProps {
   onDeleteWorkspaceHistory: () => Promise<void>;
 }
 
+interface ProviderPreset {
+  id: string;
+  label: string;
+  displayName: string;
+  protocol: ProviderProtocol;
+  baseUrl: string;
+  modelId: string;
+  isLocal: boolean;
+  headers?: Array<{ name: string; value: string; isSecret: boolean }>;
+}
+
+const PROVIDER_PRESETS: ProviderPreset[] = [
+  { id: 'custom', label: 'Custom Endpoint', displayName: 'Custom Provider', protocol: 'openai-compatible', baseUrl: 'https://api.example.com/v1', modelId: '', isLocal: false },
+  { id: 'openai', label: 'OpenAI', displayName: 'OpenAI', protocol: 'openai-compatible', baseUrl: 'https://api.openai.com/v1', modelId: 'gpt-4.1', isLocal: false },
+  { id: 'anthropic', label: 'Anthropic', displayName: 'Anthropic Claude', protocol: 'anthropic-messages', baseUrl: 'https://api.anthropic.com/v1', modelId: 'claude-sonnet-4-5', isLocal: false },
+  { id: 'openrouter', label: 'OpenRouter', displayName: 'OpenRouter', protocol: 'openai-compatible', baseUrl: 'https://openrouter.ai/api/v1', modelId: 'anthropic/claude-sonnet-4', isLocal: false },
+  { id: 'gemini', label: 'Google Gemini', displayName: 'Google Gemini', protocol: 'openai-compatible', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', modelId: 'gemini-2.5-pro', isLocal: false },
+  { id: 'deepseek', label: 'DeepSeek', displayName: 'DeepSeek', protocol: 'openai-compatible', baseUrl: 'https://api.deepseek.com/v1', modelId: 'deepseek-chat', isLocal: false },
+  { id: 'groq', label: 'Groq', displayName: 'Groq', protocol: 'openai-compatible', baseUrl: 'https://api.groq.com/openai/v1', modelId: 'llama-3.3-70b-versatile', isLocal: false },
+  { id: 'xai', label: 'xAI (Grok)', displayName: 'xAI Grok', protocol: 'openai-compatible', baseUrl: 'https://api.x.ai/v1', modelId: 'grok-3', isLocal: false },
+  { id: 'azure', label: 'Azure OpenAI', displayName: 'Azure OpenAI', protocol: 'openai-compatible', baseUrl: 'https://YOUR-RESOURCE.openai.azure.com/openai/deployments/YOUR-DEPLOYMENT?api-version=2024-10-21', modelId: 'gpt-4o', isLocal: false, headers: [{ name: 'api-key', value: '', isSecret: true }] },
+  { id: 'ollama', label: 'Ollama (Local)', displayName: 'Ollama Local', protocol: 'local-server', baseUrl: 'http://127.0.0.1:11434/v1', modelId: 'qwen3:4b', isLocal: true },
+  { id: 'lmstudio', label: 'LM Studio (Local)', displayName: 'LM Studio', protocol: 'local-server', baseUrl: 'http://127.0.0.1:1234/v1', modelId: 'local-model', isLocal: true },
+  { id: 'gguf', label: 'Local GGUF File', displayName: 'Local GGUF Model', protocol: 'local-gguf', baseUrl: '', modelId: '', isLocal: true }
+];
+
+function previewRequestUrl(protocol: ProviderProtocol, rawBaseUrl: string): string {
+  const trimmed = rawBaseUrl.trim();
+  if (!trimmed) return '(enter Base URL)';
+  try {
+    const parsed = new URL(trimmed);
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    const suffix =
+      protocol === 'anthropic-messages'
+        ? '/messages'
+        : protocol === 'custom-example'
+          ? '/generate'
+          : '/chat/completions';
+    parsed.pathname = cleanPath.toLowerCase().endsWith(suffix) ? cleanPath : `${cleanPath}${suffix}`;
+    return `POST ${parsed.toString()}`;
+  } catch {
+    return 'Invalid URL format (include https:// or http://)';
+  }
+}
+
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   initialTab = 'models',
@@ -64,7 +111,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [baseUrl, setBaseUrl] = useState('https://api.openai.com/v1');
   const [modelId, setModelId] = useState('');
   const [apiKey, setApiKey] = useState('');
-  const [headers, setHeaders] = useState<Array<{ name: string; value: string; isSecret: boolean }>>([]);
+  const [hasStoredApiKey, setHasStoredApiKey] = useState(false);
+  const [clearStoredApiKey, setClearStoredApiKey] = useState(false);
+  const [showApiKey, setShowApiKey] = useState(false);
+  const [headers, setHeaders] = useState<Array<{ name: string; value: string; secretRef?: string | null; isSecret: boolean }>>([]);
   const [capStreaming, setCapStreaming] = useState(true);
   const [capToolCalls, setCapToolCalls] = useState(true);
   const [capModelListing, setCapModelListing] = useState(true);
@@ -112,7 +162,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setBaseUrl(p.baseUrl);
     setModelId(p.modelId);
     setApiKey('');
-    setHeaders(p.headers.map((h) => ({ name: h.name, value: h.value ?? '', isSecret: h.isSecret })));
+    setHasStoredApiKey(p.hasApiKey);
+    setClearStoredApiKey(false);
+    setShowApiKey(false);
+    setHeaders(
+      p.headers.map((h) => ({
+        name: h.name,
+        value: h.value ?? '',
+        secretRef: h.secretRef ?? null,
+        isSecret: h.isSecret
+      }))
+    );
     setCapStreaming(p.capabilities.streaming);
     setCapToolCalls(p.capabilities.toolCalls);
     setCapModelListing(p.capabilities.modelListing);
@@ -125,6 +185,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setGgufPreferGpu(p.localGguf.preferGpu);
       setGgufGpuLayers(p.localGguf.gpuLayers);
       setGgufThreads(p.localGguf.threads);
+    }
+    setTestResult(null);
+    setStatusMessage(null);
+  };
+
+  const applyPreset = (preset: ProviderPreset) => {
+    setEditingId(null);
+    setProtocol(preset.protocol);
+    setDisplayName(preset.displayName);
+    setBaseUrl(preset.baseUrl);
+    setModelId(preset.modelId);
+    setApiKey('');
+    setHasStoredApiKey(false);
+    setClearStoredApiKey(false);
+    setShowApiKey(false);
+    setHeaders((preset.headers ?? []).map((h) => ({ ...h, secretRef: null })));
+    setCapStreaming(true);
+    setCapToolCalls(true);
+    setCapModelListing(preset.protocol !== 'custom-example' && preset.id !== 'azure');
+    setCapUsage(true);
+    setCapContextSize(preset.protocol === 'local-gguf' ? 8192 : 32768);
+    if (preset.protocol === 'local-gguf') {
+      if (!ggufRuntimePath && detectedAssets.runtimeBinaries[0]) setGgufRuntimePath(detectedAssets.runtimeBinaries[0]);
+      if (!ggufModelPath && detectedAssets.ggufFiles[0]) {
+        setGgufModelPath(detectedAssets.ggufFiles[0]);
+        setModelId(detectedAssets.ggufFiles[0].split(/[\\/]/).pop() ?? 'local-gguf');
+      }
     }
     setTestResult(null);
     setStatusMessage(null);
@@ -153,6 +240,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     );
     setModelId('');
     setApiKey('');
+    setHasStoredApiKey(false);
+    setClearStoredApiKey(false);
+    setShowApiKey(false);
     setHeaders([]);
     setCapStreaming(true);
     setCapToolCalls(true);
@@ -181,9 +271,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         baseUrl: baseUrl.trim(),
         modelId: modelId.trim(),
         apiKey: apiKey.trim() || undefined,
+        clearApiKey: clearStoredApiKey && !apiKey.trim(),
         headers: headers
           .filter((h) => h.name.trim().length > 0)
-          .map((h) => ({ name: h.name.trim(), value: h.value, isSecret: h.isSecret })),
+          .map((h) => ({
+            name: h.name.trim(),
+            value: h.value,
+            secretRef: h.secretRef ?? null,
+            isSecret: h.isSecret
+          })),
         capabilities: {
           streaming: capStreaming,
           toolCalls: capToolCalls,
@@ -380,6 +476,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
               {/* Profile Form */}
               <form onSubmit={handleSaveProfile} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                {/* 1-Click Provider Quick-Fill Presets (all fields remain 100% editable) */}
+                <div>
+                  <div style={{ fontSize: 11, color: 'var(--hw-text-muted)', marginBottom: 5 }}>
+                    Quick-Fill Presets (or enter any custom endpoint & API key below)
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                    {PROVIDER_PRESETS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        className="hw-btn"
+                        style={{ height: 23, fontSize: 11, padding: '0 8px' }}
+                        onClick={() => applyPreset(preset)}
+                        data-testid={`preset-provider-${preset.id}`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                   <label>
                     <div style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)', marginBottom: 4 }}>Display Name</div>
@@ -412,7 +529,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 {protocol !== 'local-gguf' ? (
                   <label>
                     <div style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)', marginBottom: 4 }}>
-                      Base URL (custom URL prefixes preserved)
+                      Base URL (custom URL prefixes & query params preserved)
                     </div>
                     <input
                       className="hw-input hw-mono"
@@ -421,6 +538,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       onChange={(e) => setBaseUrl(e.target.value)}
                       data-testid="input-provider-baseurl"
                     />
+                    <div className="hw-mono" style={{ fontSize: 10.5, color: 'var(--hw-text-muted)', marginTop: 4 }} data-testid="provider-endpoint-preview">
+                      {previewRequestUrl(protocol, baseUrl)}
+                    </div>
                   </label>
                 ) : (
                   <div className="hw-card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -535,31 +655,69 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 )}
 
                 {protocol !== 'local-gguf' && (
-                  <label>
-                    <div style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)', marginBottom: 4 }}>
-                      <KeyRound size={11} style={{ marginRight: 4 }} />
-                      API Key (optional for local servers · stored in {vaultBackend})
+                  <div>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
+                      <span style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)' }}>
+                        <KeyRound size={11} style={{ marginRight: 4 }} />
+                        API Key (optional for local servers · stored in {vaultBackend})
+                      </span>
+                      {hasStoredApiKey && !clearStoredApiKey && (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <span className="hw-badge hw-badge-local" data-testid="badge-apikey-stored">
+                            Key Stored in Vault
+                          </span>
+                          <button
+                            type="button"
+                            className="hw-btn hw-btn-ghost"
+                            style={{ height: 20, fontSize: 10.5, padding: '0 6px' }}
+                            onClick={() => {
+                              setClearStoredApiKey(true);
+                              setApiKey('');
+                            }}
+                          >
+                            Clear Key
+                          </button>
+                        </div>
+                      )}
                     </div>
-                    <input
-                      type="password"
-                      className="hw-input hw-mono"
-                      placeholder={editingId ? 'Leave blank to keep stored key' : 'sk-...'}
-                      value={apiKey}
-                      onChange={(e) => setApiKey(e.target.value)}
-                      data-testid="input-provider-apikey"
-                    />
-                  </label>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <input
+                        type={showApiKey ? 'text' : 'password'}
+                        className="hw-input hw-mono"
+                        placeholder={
+                          hasStoredApiKey && !clearStoredApiKey
+                            ? 'Stored in OS vault — leave blank to keep or enter a new key'
+                            : 'sk-... (paste any provider API key)'
+                        }
+                        value={apiKey}
+                        onChange={(e) => {
+                          setApiKey(e.target.value);
+                          if (e.target.value.length > 0) setClearStoredApiKey(false);
+                        }}
+                        data-testid="input-provider-apikey"
+                      />
+                      <button
+                        type="button"
+                        className="hw-btn hw-btn-icon"
+                        aria-label={showApiKey ? 'Hide API key' : 'Show API key'}
+                        onClick={() => setShowApiKey((v) => !v)}
+                      >
+                        {showApiKey ? <EyeOff size={13} /> : <Eye size={13} />}
+                      </button>
+                    </div>
+                  </div>
                 )}
 
                 {/* Custom Headers */}
                 <div>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
-                    <span style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)' }}>Custom Headers</span>
+                    <span style={{ fontSize: 11.5, color: 'var(--hw-text-secondary)' }}>Custom Headers (e.g. api-key, X-Title, HTTP-Referer)</span>
                     <button
                       type="button"
                       className="hw-btn"
                       style={{ height: 22, fontSize: 11 }}
-                      onClick={() => setHeaders((prev) => [...prev, { name: '', value: '', isSecret: false }])}
+                      onClick={() => setHeaders((prev) => [...prev, { name: '', value: '', secretRef: null, isSecret: false }])}
+                      data-testid="btn-add-header"
                     >
                       + Header
                     </button>
@@ -573,15 +731,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         onChange={(e) =>
                           setHeaders((prev) => prev.map((x, idx) => (idx === i ? { ...x, name: e.target.value } : x)))
                         }
+                        data-testid={`input-header-name-${i}`}
                       />
                       <input
                         type={h.isSecret ? 'password' : 'text'}
                         className="hw-input hw-mono"
-                        placeholder={h.isSecret ? 'Secret value' : 'Value'}
+                        placeholder={
+                          h.isSecret && h.secretRef
+                            ? 'Stored in vault (leave blank to keep)'
+                            : h.isSecret
+                              ? 'Secret header value'
+                              : 'Value'
+                        }
                         value={h.value}
                         onChange={(e) =>
                           setHeaders((prev) => prev.map((x, idx) => (idx === i ? { ...x, value: e.target.value } : x)))
                         }
+                        data-testid={`input-header-value-${i}`}
                       />
                       <label className="hw-badge">
                         <input
@@ -590,6 +756,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           onChange={(e) =>
                             setHeaders((prev) => prev.map((x, idx) => (idx === i ? { ...x, isSecret: e.target.checked } : x)))
                           }
+                          data-testid={`toggle-header-secret-${i}`}
                         />
                         Secret
                       </label>

@@ -84,6 +84,48 @@ describe('SQLite storage, vault, export redaction, and crash recovery', () => {
     expect(savedMsg.content).not.toContain(secretApiKey);
     expect(savedMsg.content).not.toContain(secretHeaderVal);
 
+    // Updating displayName without re-entering API key or secret header must preserve both secrets!
+    const updatedP1 = s1.saveProviderProfile({
+      id: p1.id,
+      displayName: 'Hosted Alpha Renamed',
+      protocol: p1.protocol,
+      baseUrl: p1.baseUrl,
+      modelId: p1.modelId,
+      headers: p1.headers.map((h) => ({
+        name: h.name,
+        value: h.value,
+        secretRef: h.secretRef,
+        isSecret: h.isSecret
+      }))
+    });
+    const resolvedAfterEdit = s1.resolveProviderSecrets(updatedP1);
+    expect(resolvedAfterEdit.apiKey).toBe(secretApiKey);
+    expect(resolvedAfterEdit.headers['X-Secret-Auth']).toBe(secretHeaderVal);
+
+    // Explicit clearApiKey removes only the stored API key
+    const clearedP1 = s1.saveProviderProfile({
+      id: p1.id,
+      displayName: 'Hosted Alpha Keyless',
+      protocol: p1.protocol,
+      baseUrl: p1.baseUrl,
+      modelId: p1.modelId,
+      clearApiKey: true,
+      headers: updatedP1.headers
+    });
+    expect(clearedP1.hasApiKey).toBe(false);
+    expect(s1.resolveProviderSecrets(clearedP1).apiKey).toBeNull();
+
+    // Restore key for export redaction assertion below
+    s1.saveProviderProfile({
+      id: p1.id,
+      displayName: 'Hosted Alpha',
+      protocol: p1.protocol,
+      baseUrl: p1.baseUrl,
+      modelId: p1.modelId,
+      apiKey: secretApiKey,
+      headers: updatedP1.headers
+    });
+
     // Export settings must contain zero secrets
     const exportedJson = JSON.stringify(s1.exportSettingsWithoutSecrets());
     expect(exportedJson).not.toContain(secretApiKey);
