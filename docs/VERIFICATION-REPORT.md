@@ -9,7 +9,7 @@
 
 | Artifact / Command | Path / Command | Status |
 |---|---|---|
-| Windows NSIS Installer | `release/Hexwright-Setup-1.0.0-x64.exe` (100,557,779 bytes) | **Built & Verified** |
+| Windows NSIS Installer | `release/Hexwright-Setup-1.0.0-x64.exe` (100,560,163 bytes) | **Built & Verified** |
 | Packaged Desktop Executable | `release/win-unpacked/Hexwright.exe` (201,233,408 bytes) | **Launched & E2E Verified (0 console/page errors + verified standalone outside repo)** |
 | Malvek CLI Entry Point | `apps/cli/dist/index.js` (`malvek` / `npm run cli -- ...`) | **Built & Verified** |
 | Development Launch | `npm run build && npm run dev` | **Verified** |
@@ -25,7 +25,7 @@ Command executed:
 ```powershell
 npm run build:packages; npm test
 ```
-Observed result: **6 test files passed, 27 / 27 tests passed (38.18s)**, strict TypeScript compilation across all 8 workspace packages (`contracts`, `storage`, `providers`, `runtime`, `core`, `cli`, `workbench`, `desktop`) and Vite offline renderer bundle (2,688 modules, Monaco workers + xterm.js bundled locally with zero CDN calls) exited `0`.
+Observed result: **6 test files passed, 28 / 28 tests passed**, strict TypeScript compilation across all 8 workspace packages (`contracts`, `storage`, `providers`, `runtime`, `core`, `cli`, `workbench`, `desktop`) and Vite offline renderer bundle (2,688 modules, Monaco workers + xterm.js bundled locally with zero CDN calls) exited `0`.
 
 | Acceptance Area | Verification Check | Suite / Test | Observed Result |
 |---|---|---|---|
