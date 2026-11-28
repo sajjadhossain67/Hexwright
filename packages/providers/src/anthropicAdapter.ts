@@ -117,6 +117,31 @@ export class AnthropicMessagesAdapter implements ProviderAdapter {
         anthropicMessages.push({ role: 'assistant', content: blocks });
         continue;
       }
+      if (msg.role === 'user' && msg.images && msg.images.length > 0) {
+        if (ctx.profile.capabilities.imageInput) {
+          anthropicMessages.push({
+            role: 'user',
+            content: [
+              ...msg.images.map((img) => ({
+                type: 'image',
+                source: {
+                  type: 'base64',
+                  media_type: img.mimeType,
+                  data: img.dataBase64
+                }
+              })),
+              { type: 'text', text: msg.content }
+            ]
+          });
+        } else {
+          const omitted = msg.images.map((i) => i.name || i.mimeType).join(', ');
+          anthropicMessages.push({
+            role: 'user',
+            content: `${msg.content}\n\n[Note: ${msg.images.length} image attachment(s) omitted (${omitted}) because profile "${ctx.profile.displayName}" is configured as text-only.]`
+          });
+        }
+        continue;
+      }
       anthropicMessages.push({ role: msg.role, content: msg.content });
     }
 

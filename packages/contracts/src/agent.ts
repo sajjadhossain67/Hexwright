@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { TypedErrorSchema } from './common.js';
-import { TokenUsageSchema } from './provider.js';
+import { ImageAttachmentSchema, TokenUsageSchema } from './provider.js';
 import { ApprovalModeSchema, EditorSelectionSchema } from './workspace.js';
 
 export const AgentModeSchema = z.enum(['ask', 'plan', 'build']);
@@ -206,6 +206,7 @@ export const StartRunRequestSchema = z.object({
       isDirty: z.boolean()
     })
   ).default([]),
+  images: z.array(ImageAttachmentSchema).optional(),
   confirmedHostedSwitch: z.boolean().default(false)
 });
 export type StartRunRequest = z.infer<typeof StartRunRequestSchema>;

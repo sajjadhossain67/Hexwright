@@ -113,6 +113,25 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
             }))
           };
         }
+        if (m.role === 'user' && m.images && m.images.length > 0) {
+          if (ctx.profile.capabilities.imageInput) {
+            return {
+              role: 'user',
+              content: [
+                { type: 'text', text: m.content },
+                ...m.images.map((img) => ({
+                  type: 'image_url',
+                  image_url: { url: `data:${img.mimeType};base64,${img.dataBase64}` }
+                }))
+              ]
+            };
+          }
+          const omitted = m.images.map((i) => i.name || i.mimeType).join(', ');
+          return {
+            role: 'user',
+            content: `${m.content}\n\n[Note: ${m.images.length} image attachment(s) omitted (${omitted}) because profile "${ctx.profile.displayName}" is configured as text-only.]`
+          };
+        }
         return { role: m.role, content: m.content };
       })
     };

@@ -314,7 +314,11 @@ export class MalvekAgent {
     const userTurnContent = assembled.renderedContextText
       ? `${assembled.renderedContextText}\n\n## User Request\n${request.prompt}`
       : request.prompt;
-    conversation.push({ role: 'user', content: userTurnContent });
+    conversation.push({
+      role: 'user',
+      content: userTurnContent,
+      ...(request.images && request.images.length > 0 ? { images: request.images } : {})
+    });
 
     const proposals: PatchProposal[] = [];
     const tasks: TaskExecutionResult[] = [];
