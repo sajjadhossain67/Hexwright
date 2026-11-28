@@ -1,0 +1,14 @@
+node_modules/
+dist/
+release/
+*.tsbuildinfo
+.vite/
+*.log
+.DS_Store
+Thumbs.db
+*.db
+*.db-wal
+*.db-shm
+.hexwright-test-tmp/
+coverage/
+test-results/

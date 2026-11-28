@@ -1,0 +1,28 @@
+{
+  "name": "hexwright",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Hexwright — Local-first full-stack desktop IDE with integrated coding agent Malvek",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build:packages": "npm run build -w @hexwright/contracts && npm run build -w @hexwright/storage && npm run build -w @hexwright/providers && npm run build -w @hexwright/runtime && npm run build -w @hexwright/core",
+    "build:workbench": "npm run build -w @hexwright/workbench",
+    "build:desktop": "npm run build -w @hexwright/desktop",
+    "build": "npm run build:packages && npm run build:workbench && npm run build:desktop",
+    "typecheck": "npm run build:packages && npm run typecheck -w @hexwright/workbench && npm run typecheck -w @hexwright/desktop",
+    "dev": "npm run dev -w @hexwright/desktop",
+    "test": "vitest run --exclude tests/local-inference.live.test.ts --exclude tests/e2e/**",
+    "test:live-local": "vitest run tests/local-inference.live.test.ts",
+    "test:e2e": "node scripts/run-e2e.mjs",
+    "package:win": "npm run build && npm run dist:win -w @hexwright/desktop",
+    "package:dir": "npm run build && npm run dist:dir -w @hexwright/desktop"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.4"
+  }
+}

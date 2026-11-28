@@ -1,0 +1,23 @@
+{
+  "name": "@hexwright/runtime",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@hexwright/contracts": "1.0.0",
+    "@lydell/node-pty": "^1.2.0-beta.18",
+    "chokidar": "^4.0.3",
+    "ignore": "^7.0.5",
+    "typescript": "^5.8.3"
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "name": "@hexwright/desktop",
+  "version": "1.0.0",
+  "description": "Hexwright Desktop IDE with Malvek Coding Agent",
+  "author": "Hexwright Contributors",
+  "license": "MIT",
+  "main": "./dist/main.mjs",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && node build.mjs",
+    "dev": "npm run build && electron .",
+    "dist:dir": "electron-builder --win --dir --config electron-builder.json5",
+    "dist:win": "electron-builder --win nsis --config electron-builder.json5"
+  },
+  "dependencies": {
+    "@hexwright/contracts": "1.0.0",
+    "@hexwright/core": "1.0.0",
+    "@hexwright/providers": "1.0.0",
+    "@hexwright/runtime": "1.0.0",
+    "@hexwright/storage": "1.0.0",
+    "@lydell/node-pty": "^1.2.0-beta.18",
+    "typescript": "^5.8.3"
+  },
+  "devDependencies": {
+    "electron": "^35.2.1",
+    "electron-builder": "^26.0.12",
+    "esbuild": "^0.25.2",
+    "playwright-core": "^1.52.0"
+  }
+}

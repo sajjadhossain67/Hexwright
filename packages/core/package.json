@@ -1,0 +1,26 @@
+{
+  "name": "@hexwright/core",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@hexwright/contracts": "1.0.0",
+    "@hexwright/providers": "1.0.0",
+    "@hexwright/runtime": "1.0.0",
+    "@hexwright/storage": "1.0.0",
+    "diff": "^7.0.0"
+  },
+  "devDependencies": {
+    "@types/diff": "^7.0.0"
+  }
+}

@@ -1,0 +1,743 @@
+import crypto from 'node:crypto';
+import {
+  ChatMessage,
+  HexwrightError,
+  PatchProposal,
+  ProviderProfile,
+  RunRecord,
+  StartRunRequest,
+  TaskExecutionResult,
+  TokenUsage,
+  ToolCallLog,
+  ToolCallRequest,
+  ToolDefinition,
+  WorkbenchEvent,
+  WorkspaceSettings
+} from '@hexwright/contracts';
+import { parseTextOnlyPatchProposals, ProviderRegistry } from '@hexwright/providers';
+import { IsolatedTaskRunner, LocalInferenceManager, normalizeRelativePath, WorkspaceFileSystem } from '@hexwright/runtime';
+import { HexwrightStorage } from '@hexwright/storage';
+import { ContextAssembler } from './contextAssembler.js';
+import { PatchEngine, ProposedEditInput } from './patchEngine.js';
+
+const MAX_AGENT_TURNS = 8;
+
+const MALVEK_TOOLS: ToolDefinition[] = [
+  {
+    name: 'read_file',
+    description: 'Read a file inside the current workspace (uses unsaved editor buffer if open).',
+    parameters: {
+      type: 'object',
+      properties: { path: { type: 'string', description: 'Workspace-relative path' } },
+      required: ['path']
+    }
+  },
+  {
+    name: 'list_files',
+    description: 'List workspace files respecting ignore rules.',
+    parameters: {
+      type: 'object',
+      properties: { directory: { type: 'string', description: 'Optional relative subdirectory' } }
+    }
+  },
+  {
+    name: 'search_files',
+    description: 'Search text across workspace files.',
+    parameters: {
+      type: 'object',
+      properties: { query: { type: 'string', description: 'Literal text query' } },
+      required: ['query']
+    }
+  },
+  {
+    name: 'propose_patch',
+    description: 'Propose a multi-file edit to workspace files. Provide complete updated file contents for each modified/created file.',
+    parameters: {
+      type: 'object',
+      properties: {
+        summary: { type: 'string', description: 'Brief explanation of the proposed change' },
+        edits: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              path: { type: 'string' },
+              kind: { type: 'string', enum: ['modify', 'create', 'delete'] },
+              content: { type: 'string' }
+            },
+            required: ['path', 'content']
+          }
+        }
+      },
+      required: ['summary', 'edits']
+    }
+  },
+  {
+    name: 'run_task',
+    description: 'Execute a configured build or test task in the workspace isolated runner.',
+    parameters: {
+      type: 'object',
+      properties: {
+        task_name: { type: 'string', description: 'Name of a configured workspace task' },
+        command: { type: 'string', description: 'Executable command if no named task matches' },
+        args: { type: 'array', items: { type: 'string' } }
+      }
+    }
+  }
+];
+
+function extractCitations(text: string): Array<{ relativePath: string; startLine: number; endLine: number }> {
+  const citations: Array<{ relativePath: string; startLine: number; endLine: number }> = [];
+  const seen = new Set<string>();
+  const regex = /([A-Za-z0-9_./-]+\.[A-Za-z0-9]+):(\d+)(?:-(\d+))?/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    const rel = normalizeRelativePath(match[1] ?? '');
+    const startLine = Number(match[2] ?? 1);
+    const endLine = Number(match[3] ?? startLine);
+    const key = `${rel}:${startLine}-${endLine}`;
+    if (!seen.has(key) && startLine > 0) {
+      seen.add(key);
+      citations.push({ relativePath: rel, startLine, endLine: Math.max(startLine, endLine) });
+    }
+  }
+  return citations;
+}
+
+function buildSystemPrompt(mode: StartRunRequest['mode'], agentName: string, supportsTools: boolean): string {
+  const base = `You are ${agentName}, the integrated coding agent inside the Hexwright IDE. Be accurate, concise, and grounded strictly in the workspace files provided.`;
+  if (mode === 'ask') {
+    return `${base}
+Mode: ASK (read-only).
+- Answer the user's question directly and cite exact workspace file paths and line ranges using the format \`path/to/file.ts:12-24\`.
+- Never claim to have modified files or executed tests.`;
+  }
+  if (mode === 'plan') {
+    return `${base}
+Mode: PLAN (read-only planning).
+- Produce a clear, ordered implementation plan with:
+  1. Affected files (exact workspace paths)
+  2. Intended changes per file
+  3. Concrete verification / test steps
+- Do not modify files in Plan mode.`;
+  }
+
+  if (!supportsTools) {
+    return `${base}
+Mode: BUILD (text-only patch proposal mode — native tool calling is unavailable for this model).
+- Propose reviewable file edits by outputting one or more fenced blocks in this exact format:
+\`\`\`hexwright-file path="relative/path/to/file.ts"
+<complete updated file content>
+\`\`\`
+- Alternatively, you may output a standard \`\`\`diff block with --- a/path and +++ b/path headers.
+- Never claim a test passed unless the user or runner actually ran it and reported exit code 0.`;
+  }
+
+  return `${base}
+Mode: BUILD.
+- Inspect files with read_file/search_files/list_files as needed.
+- Propose multi-file code changes using the \`propose_patch\` tool with complete, clean file contents (preserve unrelated user edits!).
+- Verify changes using \`run_task\` when authorized. Always report the actual captured command output and exit code; never claim a test passed without executing it.`;
+}
+
+export class MalvekAgent {
+  private readonly activeControllers = new Map<string, AbortController>();
+
+  constructor(
+    private readonly storage: HexwrightStorage,
+    private readonly providers: ProviderRegistry,
+    private readonly fs: WorkspaceFileSystem,
+    private readonly contextAssembler: ContextAssembler,
+    private readonly patchEngine: PatchEngine,
+    private readonly taskRunner: IsolatedTaskRunner,
+    private readonly localInference: LocalInferenceManager,
+    private readonly emitEvent: (event: WorkbenchEvent) => void
+  ) {}
+
+  stopRun(runId: string): boolean {
+    const controller = this.activeControllers.get(runId);
+    const killedTasks = this.taskRunner.stopTasksForRun(runId);
+    if (controller) {
+      controller.abort();
+      this.activeControllers.delete(runId);
+      return true;
+    }
+    return killedTasks > 0;
+  }
+
+  async run(request: StartRunRequest): Promise<{
+    run: RunRecord;
+    sessionId: string;
+    proposals: PatchProposal[];
+    tasks: TaskExecutionResult[];
+  }> {
+    const workspace = this.storage.getWorkspace(request.workspaceId);
+    if (!workspace) {
+      throw new HexwrightError('VALIDATION_ERROR', `Workspace not found: ${request.workspaceId}`);
+    }
+    const profile = this.storage.getProviderProfile(request.providerProfileId);
+    if (!profile) {
+      throw new HexwrightError('VALIDATION_ERROR', `Provider profile not found: ${request.providerProfileId}`);
+    }
+
+    const prefs = this.storage.getPreferences();
+    if (prefs.offlineMode && !profile.isLocal) {
+      throw new HexwrightError(
+        'OFFLINE_BLOCKED',
+        `Offline mode is enabled. Switch to a local server or local GGUF model, or disable Offline mode.`
+      );
+    }
+
+    let session = request.sessionId ? this.storage.getSession(request.sessionId) : null;
+    if (!session) {
+      session = this.storage.createSession({
+        workspaceId: workspace.id,
+        title: request.prompt.slice(0, 64),
+        providerProfileId: profile.id,
+        modelId: request.modelId,
+        localOnly: workspace.localOnly || profile.isLocal
+      });
+    }
+
+    if ((session.localOnly || workspace.localOnly) && !profile.isLocal && !request.confirmedHostedSwitch) {
+      throw new HexwrightError(
+        'OFFLINE_BLOCKED',
+        `This session is marked local-only. Confirm switching to hosted provider "${profile.displayName}" after reviewing outgoing files and conversation turns.`
+      );
+    }
+
+    if (session.providerProfileId !== profile.id || session.modelId !== request.modelId) {
+      this.storage.updateSessionProvider(
+        session.id,
+        profile.id,
+        request.modelId,
+        profile.isLocal ? session.localOnly : false
+      );
+    }
+
+    // Resolve endpoint (starting managed llama.cpp runtime automatically if local-gguf)
+    let endpointOverride: string | undefined;
+    if (profile.protocol === 'local-gguf') {
+      const existingEndpoint = this.localInference.getActiveEndpointForProfile(profile.id);
+      if (existingEndpoint) {
+        endpointOverride = existingEndpoint;
+      } else if (profile.localGguf) {
+        const started = await this.localInference.start(profile.id, profile.localGguf);
+        endpointOverride = started.endpointUrl ?? undefined;
+      } else {
+        throw new HexwrightError('LOCAL_RUNTIME_UNAVAILABLE', 'Local GGUF profile has no runtime or model configured.');
+      }
+    }
+
+    const existingMessages = this.storage.listMessages(session.id);
+    const assembled = await this.contextAssembler.assemble({
+      workspace,
+      profile,
+      modelId: request.modelId,
+      endpointUrl: endpointOverride || profile.baseUrl,
+      prompt: request.prompt,
+      selection: request.selection,
+      referencedFiles: request.referencedFiles,
+      pinnedFiles: request.pinnedFiles,
+      excludedFiles: request.excludedFiles,
+      openBuffers: request.openBuffers,
+      previousTurnsCount: existingMessages.length,
+      sessionWasLocalOnly: session.localOnly
+    });
+
+    if (assembled.preview.pinnedOverflowed) {
+      throw new HexwrightError(
+        'PROVIDER_CONTEXT_OVERFLOW',
+        `Pinned selections (${assembled.preview.totalChars.toLocaleString()} chars) exceed the model's context budget (${assembled.preview.budgetChars.toLocaleString()} chars). Narrow pinned files or increase context size.`
+      );
+    }
+
+    const runId = `run_${crypto.randomUUID()}`;
+    const controller = new AbortController();
+    this.activeControllers.set(runId, controller);
+
+    const run: RunRecord = {
+      id: runId,
+      sessionId: session.id,
+      workspaceId: workspace.id,
+      mode: request.mode,
+      status: 'planning',
+      providerProfileId: profile.id,
+      providerName: profile.displayName,
+      modelId: request.modelId,
+      isLocal: profile.isLocal,
+      approvalMode: workspace.approvalMode,
+      prompt: request.prompt,
+      assistantOutput: '',
+      usage: null,
+      error: null,
+      interruptedReason: null,
+      startedAt: new Date().toISOString(),
+      finishedAt: null
+    };
+
+    const persistAndEmitRun = (patch?: Partial<RunRecord>) => {
+      if (patch) Object.assign(run, patch);
+      this.storage.saveRun(run);
+      this.storage.appendRunEvent(run.id, 'run_state', { status: run.status, error: run.error });
+      this.emitEvent({ type: 'run_state', run: { ...run } });
+    };
+
+    this.storage.addMessage({
+      sessionId: session.id,
+      runId: run.id,
+      role: 'user',
+      content: request.prompt,
+      citations: []
+    });
+    persistAndEmitRun();
+
+    const adapter = this.providers.get(profile.protocol);
+    const secrets = this.storage.resolveProviderSecrets(profile);
+    const supportsTools = profile.capabilities.toolCalls && request.mode !== 'ask';
+    const availableTools =
+      request.mode === 'plan'
+        ? MALVEK_TOOLS.filter((t) => t.name === 'read_file' || t.name === 'list_files' || t.name === 'search_files')
+        : request.mode === 'build'
+          ? MALVEK_TOOLS
+          : [];
+
+    const conversation: ChatMessage[] = [
+      { role: 'system', content: buildSystemPrompt(request.mode, prefs.branding.agentName, supportsTools) }
+    ];
+    for (const m of existingMessages.slice(-12)) {
+      if (m.role === 'user' || m.role === 'assistant') {
+        conversation.push({ role: m.role, content: m.content });
+      }
+    }
+    const userTurnContent = assembled.renderedContextText
+      ? `${assembled.renderedContextText}\n\n## User Request\n${request.prompt}`
+      : request.prompt;
+    conversation.push({ role: 'user', content: userTurnContent });
+
+    const proposals: PatchProposal[] = [];
+    const tasks: TaskExecutionResult[] = [];
+    let accumulatedUsage: TokenUsage | null = null;
+    const dedupCache = new Map<string, string>();
+
+    try {
+      for (let turn = 0; turn < MAX_AGENT_TURNS; turn++) {
+        if (controller.signal.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        persistAndEmitRun({ status: 'streaming' });
+
+        let turnText = '';
+        const turnToolCalls: ToolCallRequest[] = [];
+
+        for await (const ev of adapter.chat(
+          {
+            messages: conversation,
+            tools: supportsTools ? availableTools : undefined
+          },
+          {
+            profile,
+            modelId: request.modelId,
+            apiKey: secrets.apiKey,
+            headers: secrets.headers,
+            endpointOverride,
+            offlineMode: prefs.offlineMode,
+            signal: controller.signal
+          }
+        )) {
+          if (ev.type === 'text_delta') {
+            turnText += ev.delta;
+            run.assistantOutput += ev.delta;
+            this.emitEvent({ type: 'run_delta', runId: run.id, sessionId: session.id, delta: ev.delta });
+          } else if (ev.type === 'tool_call') {
+            turnToolCalls.push(ev.toolCall);
+          } else if (ev.type === 'usage') {
+            accumulatedUsage = ev.usage;
+          } else if (ev.type === 'done' && ev.usage) {
+            accumulatedUsage = ev.usage;
+          }
+        }
+
+        if (turnToolCalls.length === 0) {
+          // If Build mode & text-only model (or model emitted text patch block), parse reviewable patches!
+          if (request.mode === 'build' && turnText.trim().length > 0) {
+            const parsedEdits = parseTextOnlyPatchProposals(turnText);
+            if (parsedEdits.length > 0) {
+              const editInputs: ProposedEditInput[] = parsedEdits.map((e) =>
+                e.mode === 'unified-diff'
+                  ? { relativePath: e.relativePath, unifiedDiff: e.content }
+                  : { relativePath: e.relativePath, content: e.content }
+              );
+              const proposal = await this.patchEngine.createProposal({
+                runId: run.id,
+                workspaceId: workspace.id,
+                workspaceRoot: workspace.rootPath,
+                summary: `Text-mode patch proposal (${editInputs.length} file${editInputs.length === 1 ? '' : 's'})`,
+                source: 'text_patch',
+                edits: editInputs,
+                openBuffers: request.openBuffers
+              });
+              proposals.push(proposal);
+              this.emitEvent({ type: 'patch_proposed', proposal });
+              persistAndEmitRun({
+                status: 'awaiting_approval',
+                usage: accumulatedUsage,
+                finishedAt: new Date().toISOString()
+              });
+              break;
+            }
+          }
+
+          persistAndEmitRun({
+            status: 'completed',
+            usage: accumulatedUsage,
+            finishedAt: new Date().toISOString()
+          });
+          break;
+        }
+
+        // Record assistant message with tool calls
+        conversation.push({
+          role: 'assistant',
+          content: turnText,
+          toolCalls: turnToolCalls
+        });
+
+        let pausedForApproval = false;
+
+        for (const tc of turnToolCalls) {
+          if (controller.signal.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+
+          const dedupKey = `${tc.name}:${JSON.stringify(tc.parsedArguments ?? {})}`;
+          const logEntry: ToolCallLog = {
+            id: `tcl_${crypto.randomUUID()}`,
+            runId: run.id,
+            toolCallId: tc.id,
+            toolName: tc.name,
+            argumentsJson: tc.argumentsJson,
+            status: 'pending',
+            resultSummary: null,
+            createdAt: new Date().toISOString()
+          };
+
+          if (dedupCache.has(dedupKey)) {
+            logEntry.status = 'deduplicated';
+            logEntry.resultSummary = 'Duplicate tool call deduplicated; returned cached result.';
+            this.storage.saveToolCall(logEntry);
+            this.emitEvent({ type: 'run_tool_call', runId: run.id, toolCall: logEntry });
+            conversation.push({
+              role: 'tool',
+              toolCallId: tc.id,
+              toolName: tc.name,
+              content: dedupCache.get(dedupKey)!
+            });
+            continue;
+          }
+
+          const toolResult = await this.executeBrokeredTool({
+            tc,
+            logEntry,
+            run,
+            workspace,
+            request,
+            controller,
+            proposals,
+            tasks,
+            onStatusChange: (status) => persistAndEmitRun({ status }),
+            markPausedForApproval: () => {
+              pausedForApproval = true;
+            }
+          });
+
+          dedupCache.set(dedupKey, toolResult);
+          conversation.push({
+            role: 'tool',
+            toolCallId: tc.id,
+            toolName: tc.name,
+            content: toolResult
+          });
+        }
+
+        if (pausedForApproval) {
+          persistAndEmitRun({
+            status: 'awaiting_approval',
+            usage: accumulatedUsage,
+            finishedAt: new Date().toISOString()
+          });
+          break;
+        }
+      }
+
+      if (run.status === 'streaming' || run.status === 'planning' || run.status === 'testing' || run.status === 'applying') {
+        persistAndEmitRun({
+          status: 'completed',
+          usage: accumulatedUsage,
+          finishedAt: new Date().toISOString()
+        });
+      }
+
+      if (run.assistantOutput.trim().length > 0) {
+        this.storage.addMessage({
+          sessionId: session.id,
+          runId: run.id,
+          role: 'assistant',
+          content: run.assistantOutput,
+          citations: extractCitations(run.assistantOutput)
+        });
+      }
+
+      return { run, sessionId: session.id, proposals, tasks };
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        if (run.assistantOutput.trim().length > 0) {
+          this.storage.addMessage({
+            sessionId: session.id,
+            runId: run.id,
+            role: 'assistant',
+            content: `${run.assistantOutput}\n\n_[Run cancelled by developer]_`,
+            citations: extractCitations(run.assistantOutput)
+          });
+        }
+        persistAndEmitRun({
+          status: 'cancelled',
+          usage: accumulatedUsage,
+          finishedAt: new Date().toISOString()
+        });
+        return { run, sessionId: session.id, proposals, tasks };
+      }
+
+      const typedError =
+        err instanceof HexwrightError
+          ? err.toJSON()
+          : {
+              code: 'INTERNAL_ERROR' as const,
+              message: err instanceof Error ? err.message : String(err),
+              retryable: false
+            };
+
+      if (run.assistantOutput.trim().length > 0) {
+        this.storage.addMessage({
+          sessionId: session.id,
+          runId: run.id,
+          role: 'assistant',
+          content: `${run.assistantOutput}\n\n_[Interrupted: ${typedError.message}]_`,
+          citations: extractCitations(run.assistantOutput)
+        });
+      }
+
+      persistAndEmitRun({
+        status: typedError.code === 'PROVIDER_STREAM_INTERRUPTED' ? 'interrupted' : 'failed',
+        error: typedError,
+        interruptedReason: typedError.code === 'PROVIDER_STREAM_INTERRUPTED' ? typedError.message : null,
+        usage: accumulatedUsage,
+        finishedAt: new Date().toISOString()
+      });
+      return { run, sessionId: session.id, proposals, tasks };
+    } finally {
+      this.activeControllers.delete(runId);
+    }
+  }
+
+  private async executeBrokeredTool(ctx: {
+    tc: ToolCallRequest;
+    logEntry: ToolCallLog;
+    run: RunRecord;
+    workspace: WorkspaceSettings;
+    request: StartRunRequest;
+    controller: AbortController;
+    proposals: PatchProposal[];
+    tasks: TaskExecutionResult[];
+    onStatusChange: (status: RunRecord['status']) => void;
+    markPausedForApproval: () => void;
+  }): Promise<string> {
+    const args = ctx.tc.parsedArguments ?? {};
+    const saveLog = (status: ToolCallLog['status'], summary: string) => {
+      ctx.logEntry.status = status;
+      ctx.logEntry.resultSummary = summary;
+      this.storage.saveToolCall(ctx.logEntry);
+      this.emitEvent({ type: 'run_tool_call', runId: ctx.run.id, toolCall: { ...ctx.logEntry } });
+    };
+
+    try {
+      if (ctx.tc.name === 'read_file') {
+        const rel = normalizeRelativePath(String(args.path ?? ''));
+        const openBuf = ctx.request.openBuffers.find((b) => normalizeRelativePath(b.relativePath) === rel);
+        let content: string;
+        if (openBuf) {
+          content = openBuf.content;
+        } else {
+          content = (await this.fs.readFile(ctx.workspace.rootPath, rel)).content;
+        }
+        saveLog('executed', `Read ${rel} (${content.length} chars)`);
+        return JSON.stringify({ path: rel, content });
+      }
+
+      if (ctx.tc.name === 'list_files') {
+        const files = await this.fs.listAllFiles(ctx.workspace.rootPath, ctx.workspace.excludedPaths);
+        const dirFilter = args.directory ? normalizeRelativePath(String(args.directory)) : '';
+        const filtered = dirFilter ? files.filter((f) => f.startsWith(dirFilter)) : files;
+        saveLog('executed', `Listed ${filtered.length} files`);
+        return JSON.stringify({ files: filtered.slice(0, 300) });
+      }
+
+      if (ctx.tc.name === 'search_files') {
+        const query = String(args.query ?? '');
+        const matches = await this.fs.searchProject(ctx.workspace.rootPath, query, {
+          maxResults: 50,
+          excludedPaths: ctx.workspace.excludedPaths
+        });
+        saveLog('executed', `Found ${matches.length} match(es) for "${query}"`);
+        return JSON.stringify({ matches });
+      }
+
+      if (ctx.tc.name === 'propose_patch') {
+        if (ctx.workspace.approvalMode === 'read-only') {
+          this.storage.recordApprovalDecision(ctx.run.id, null, 'denied', 'read-only-policy');
+          saveLog('denied', 'Workspace is in read-only mode; file edits denied.');
+          return JSON.stringify({
+            status: 'denied',
+            reason: 'Workspace approval mode is read-only. Do not modify files.'
+          });
+        }
+
+        const rawEdits = Array.isArray(args.edits) ? (args.edits as Array<Record<string, unknown>>) : [];
+        const edits: ProposedEditInput[] = rawEdits.map((e) => ({
+          relativePath: String(e.path ?? ''),
+          kind: (e.kind as ProposedEditInput['kind']) ?? undefined,
+          content: e.content !== undefined ? String(e.content) : ''
+        }));
+        const summary = String(args.summary ?? 'Proposed multi-file patch');
+        const proposal = await this.patchEngine.createProposal({
+          runId: ctx.run.id,
+          workspaceId: ctx.workspace.id,
+          workspaceRoot: ctx.workspace.rootPath,
+          summary,
+          source: 'tool_call',
+          edits,
+          openBuffers: ctx.request.openBuffers
+        });
+        ctx.proposals.push(proposal);
+        this.emitEvent({ type: 'patch_proposed', proposal });
+
+        if (ctx.workspace.approvalMode === 'workspace-automation' && ctx.workspace.autoApproveEdits) {
+          ctx.onStatusChange('applying');
+          const applied = await this.patchEngine.applyProposal({
+            proposalId: proposal.id,
+            workspaceRoot: ctx.workspace.rootPath,
+            openBuffers: ctx.request.openBuffers
+          });
+          this.emitEvent({ type: 'patch_updated', proposal: applied.proposal });
+          if (applied.conflicts.length > 0) {
+            saveLog('pending', `Conflict detected on ${applied.conflicts.map((c) => c.relativePath).join(', ')}`);
+            ctx.markPausedForApproval();
+            return JSON.stringify({
+              status: 'conflict',
+              proposalId: proposal.id,
+              conflicts: applied.conflicts.map((c) => c.relativePath)
+            });
+          }
+          // Update in-memory openBuffers view for subsequent tools in this run
+          for (const af of applied.appliedFiles) {
+            const idx = ctx.request.openBuffers.findIndex((b) => normalizeRelativePath(b.relativePath) === af.relativePath);
+            if (idx >= 0) {
+              ctx.request.openBuffers[idx] = {
+                relativePath: af.relativePath,
+                content: af.content,
+                version: ctx.request.openBuffers[idx]!.version + 1,
+                isDirty: false
+              };
+            }
+          }
+          saveLog('approved', `Auto-applied patch ${proposal.id} (${applied.appliedFiles.length} files)`);
+          return JSON.stringify({
+            status: 'applied',
+            proposalId: proposal.id,
+            files: applied.appliedFiles.map((f) => f.relativePath)
+          });
+        }
+
+        saveLog('pending', `Proposed patch ${proposal.id} awaiting developer diff review`);
+        ctx.markPausedForApproval();
+        return JSON.stringify({
+          status: 'awaiting_approval',
+          proposalId: proposal.id,
+          message: 'Patch presented to developer for diff review.'
+        });
+      }
+
+      if (ctx.tc.name === 'run_task') {
+        if (ctx.workspace.approvalMode === 'read-only') {
+          this.storage.recordApprovalDecision(ctx.run.id, null, 'denied', 'task-read-only-policy');
+          saveLog('denied', 'Task execution denied in read-only mode.');
+          return JSON.stringify({ status: 'denied', reason: 'Read-only mode prohibits task execution.' });
+        }
+
+        const requestedName = args.task_name ? String(args.task_name) : '';
+        const matchedTask = ctx.workspace.allowedTasks.find(
+          (t) => t.name.toLowerCase() === requestedName.toLowerCase() || t.id === requestedName
+        );
+
+        const canAutoRun =
+          ctx.workspace.approvalMode === 'workspace-automation' && matchedTask && matchedTask.autoApprove;
+
+        if (!canAutoRun) {
+          this.storage.recordApprovalDecision(ctx.run.id, null, 'denied', 'task-not-auto-approved');
+          saveLog(
+            'denied',
+            `Task "${requestedName || String(args.command ?? '')}" is not pre-authorized for automatic execution.`
+          );
+          return JSON.stringify({
+            status: 'denied',
+            reason:
+              'Task is not pre-authorized for automatic execution. Ask the developer to run it from the Task Runner or authorize it in Workspace Automation settings.'
+          });
+        }
+
+        ctx.onStatusChange('testing');
+        const result = await this.taskRunner.execute({
+          workspaceId: ctx.workspace.id,
+          workspaceRoot: ctx.workspace.rootPath,
+          runId: ctx.run.id,
+          taskName: matchedTask.name,
+          command: matchedTask.command,
+          args: matchedTask.args,
+          cwdRelative: matchedTask.cwd,
+          allowNetwork: matchedTask.allowNetwork,
+          signal: ctx.controller.signal,
+          onStart: (task) => {
+            this.storage.saveTaskRun(task);
+            this.emitEvent({ type: 'task_started', task });
+          },
+          onOutput: (taskId, stream, chunk) => {
+            this.emitEvent({ type: 'task_output', taskId, stream, chunk });
+          }
+        });
+        this.storage.saveTaskRun(result);
+        ctx.tasks.push(result);
+        this.emitEvent({ type: 'task_finished', task: result });
+
+        saveLog(
+          result.exitCode === 0 ? 'executed' : 'failed',
+          `Task "${matchedTask.name}" exited with code ${result.exitCode ?? 'null'}`
+        );
+        return JSON.stringify({
+          taskId: result.id,
+          taskName: result.taskName,
+          exitCode: result.exitCode,
+          status: result.status,
+          stdout: result.stdout.slice(-4000),
+          stderr: result.stderr.slice(-4000)
+        });
+      }
+
+      saveLog('failed', `Unknown tool "${ctx.tc.name}"`);
+      return JSON.stringify({ error: `Unknown tool "${ctx.tc.name}"` });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      saveLog('failed', msg);
+      return JSON.stringify({ error: msg });
+    }
+  }
+}
