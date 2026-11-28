@@ -1202,46 +1202,82 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               <div className="hw-card">
                 <div style={{ fontWeight: 600, marginBottom: 10 }}>Liquid Glass Theme</div>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
                   <button
                     type="button"
-                    className="hw-card"
+                    className={`hw-theme-card ${preferences.theme === 'glass-dark' ? 'active' : ''}`}
                     style={{
-                      textAlign: 'left',
-                      cursor: 'pointer',
-                      borderColor: preferences.theme === 'glass-dark' ? 'var(--hw-accent-bright)' : undefined,
-                      background: 'linear-gradient(145deg, #161922, #0d0f14)',
-                      color: '#f1f3f7'
+                      background: 'radial-gradient(circle at 18% 12%, rgba(168,46,66,0.28), transparent 55%), linear-gradient(155deg, #171b24 0%, #0b0d12 100%)',
+                      color: '#f2f4f8'
                     }}
                     onClick={() => void onUpdatePreferences({ theme: 'glass-dark' })}
                     data-testid="theme-card-glass-dark"
                   >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 650 }}>
-                      <Moon size={15} /> Liquid Glass Dark
+                    <div className="hw-theme-preview-window" style={{ background: '#0c0f15' }}>
+                      <div style={{ width: '24%', background: 'rgba(255,255,255,0.06)', borderRight: '1px solid rgba(255,255,255,0.1)', padding: 6, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        <span style={{ height: 4, width: '70%', borderRadius: 4, background: 'rgba(255,255,255,0.25)' }} />
+                        <span style={{ height: 4, width: '90%', borderRadius: 4, background: 'rgba(207,75,97,0.65)' }} />
+                        <span style={{ height: 4, width: '55%', borderRadius: 4, background: 'rgba(255,255,255,0.16)' }} />
+                      </div>
+                      <div style={{ flex: 1, padding: 6, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        <span style={{ height: 4, width: '48%', borderRadius: 4, background: '#e26e82' }} />
+                        <span style={{ height: 4, width: '74%', borderRadius: 4, background: 'rgba(255,255,255,0.32)' }} />
+                        <span style={{ height: 4, width: '60%', borderRadius: 4, background: '#86d9a8' }} />
+                      </div>
+                      <div style={{ width: '28%', background: 'rgba(255,255,255,0.05)', borderLeft: '1px solid rgba(255,255,255,0.1)', padding: 6, display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
+                        <span style={{ height: 6, width: '80%', borderRadius: 6, background: 'rgba(164,44,64,0.45)' }} />
+                        <span style={{ height: 10, width: '100%', borderRadius: 6, background: 'rgba(255,255,255,0.09)' }} />
+                      </div>
                     </div>
-                    <div style={{ fontSize: 11.5, opacity: 0.78, marginTop: 4 }}>
-                      Charcoal obsidian translucency, specular top bevels, and restrained oxblood accents.
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <span style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 650 }}>
+                        <Moon size={14} /> Liquid Glass Dark
+                      </span>
+                      {preferences.theme === 'glass-dark' && (
+                        <span className="hw-badge hw-badge-accent">Active</span>
+                      )}
+                    </div>
+                    <div style={{ fontSize: 11.5, opacity: 0.78, lineHeight: 1.4 }}>
+                      Edge-to-edge obsidian translucency, luminous specular bevels, and restrained oxblood accents.
                     </div>
                   </button>
 
                   <button
                     type="button"
-                    className="hw-card"
+                    className={`hw-theme-card ${preferences.theme === 'glass-light' ? 'active' : ''}`}
                     style={{
-                      textAlign: 'left',
-                      cursor: 'pointer',
-                      borderColor: preferences.theme === 'glass-light' ? 'var(--hw-accent-bright)' : undefined,
-                      background: 'linear-gradient(145deg, #ffffff, #e8edf5)',
-                      color: '#141821'
+                      background: 'radial-gradient(circle at 18% 12%, rgba(176,52,74,0.16), transparent 55%), radial-gradient(circle at 86% 20%, rgba(92,146,232,0.18), transparent 55%), linear-gradient(155deg, #ffffff 0%, #e9eef7 100%)',
+                      color: '#121722'
                     }}
                     onClick={() => void onUpdatePreferences({ theme: 'glass-light' })}
                     data-testid="theme-card-glass-light"
                   >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 650 }}>
-                      <Sun size={15} /> Liquid Glass Light
+                    <div className="hw-theme-preview-window" style={{ background: '#f9fbfe' }}>
+                      <div style={{ width: '24%', background: 'rgba(255,255,255,0.75)', borderRight: '1px solid rgba(15,23,42,0.1)', padding: 6, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        <span style={{ height: 4, width: '70%', borderRadius: 4, background: 'rgba(15,23,42,0.22)' }} />
+                        <span style={{ height: 4, width: '90%', borderRadius: 4, background: 'rgba(142,31,50,0.60)' }} />
+                        <span style={{ height: 4, width: '55%', borderRadius: 4, background: 'rgba(15,23,42,0.14)' }} />
+                      </div>
+                      <div style={{ flex: 1, padding: 6, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        <span style={{ height: 4, width: '48%', borderRadius: 4, background: '#962034' }} />
+                        <span style={{ height: 4, width: '74%', borderRadius: 4, background: 'rgba(15,23,42,0.32)' }} />
+                        <span style={{ height: 4, width: '60%', borderRadius: 4, background: '#156f45' }} />
+                      </div>
+                      <div style={{ width: '28%', background: 'rgba(255,255,255,0.68)', borderLeft: '1px solid rgba(15,23,42,0.1)', padding: 6, display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
+                        <span style={{ height: 6, width: '80%', borderRadius: 6, background: 'rgba(142,31,50,0.28)' }} />
+                        <span style={{ height: 10, width: '100%', borderRadius: 6, background: 'rgba(15,23,42,0.08)' }} />
+                      </div>
                     </div>
-                    <div style={{ fontSize: 11.5, opacity: 0.78, marginTop: 4 }}>
-                      Frosted porcelain luminance, crisp dark ink legibility, and specular glass depth.
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <span style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 650 }}>
+                        <Sun size={14} /> Liquid Glass Light
+                      </span>
+                      {preferences.theme === 'glass-light' && (
+                        <span className="hw-badge hw-badge-accent">Active</span>
+                      )}
+                    </div>
+                    <div style={{ fontSize: 11.5, opacity: 0.78, lineHeight: 1.4 }}>
+                      Edge-to-edge frosted porcelain luminance, crisp dark ink legibility, and optical glass depth.
                     </div>
                   </button>
                 </div>

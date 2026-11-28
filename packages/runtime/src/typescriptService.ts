@@ -265,7 +265,12 @@ export class TypeScriptLanguageRuntime {
     const out: DocumentSymbol[] = [];
 
     const visit = (node: ts.NavigationTree, container?: string) => {
-      if (node.text && node.text !== '<global>' && node.spans[0]) {
+      const isSyntheticRoot =
+        !node.text ||
+        node.text === '<global>' ||
+        node.kind === 'module' ||
+        node.kind === 'script';
+      if (!isSyntheticRoot && node.spans[0]) {
         const span = node.spans[0];
         const start = sf.getLineAndCharacterOfPosition(span.start);
         const end = sf.getLineAndCharacterOfPosition(span.start + span.length);
@@ -278,7 +283,7 @@ export class TypeScriptLanguageRuntime {
           containerName: container
         });
       }
-      const nextContainer = node.text && node.text !== '<global>' ? node.text : container;
+      const nextContainer = !isSyntheticRoot ? node.text : container;
       for (const child of node.childItems ?? []) {
         visit(child, nextContainer);
       }

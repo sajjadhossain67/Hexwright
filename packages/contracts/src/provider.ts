@@ -104,9 +104,17 @@ export const ToolCallRequestSchema = z.object({
 });
 export type ToolCallRequest = z.infer<typeof ToolCallRequestSchema>;
 
+export const ImageAttachmentSchema = z.object({
+  name: z.string().optional(),
+  mimeType: z.string().min(1),
+  dataBase64: z.string().min(1)
+});
+export type ImageAttachment = z.infer<typeof ImageAttachmentSchema>;
+
 export const ChatMessageSchema = z.object({
   role: z.enum(['system', 'user', 'assistant', 'tool']),
   content: z.string(),
+  images: z.array(ImageAttachmentSchema).optional(),
   toolCallId: z.string().optional(),
   toolName: z.string().optional(),
   toolCalls: z.array(ToolCallRequestSchema).optional()

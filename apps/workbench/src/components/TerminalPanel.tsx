@@ -53,16 +53,16 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   const getTermTheme = (t: ThemeMode) =>
     t === 'glass-light'
       ? {
-          background: '#f7f9fc',
-          foreground: '#141821',
+          background: '#f6f9fd',
+          foreground: '#121722',
           cursor: '#8e1f32',
           selectionBackground: 'rgba(142, 31, 50, 0.20)'
         }
       : {
-          background: '#0f1217',
-          foreground: '#edf0f6',
-          cursor: '#c9465b',
-          selectionBackground: 'rgba(201, 70, 91, 0.28)'
+          background: '#0b0e13',
+          foreground: '#eef1f8',
+          cursor: '#cf4b61',
+          selectionBackground: 'rgba(207, 75, 97, 0.28)'
         };
 
   useEffect(() => {

@@ -844,7 +844,17 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
             }}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <span className="hw-badge hw-badge-accent">{reviewingProposal.status}</span>
+              <span
+                className={`hw-badge ${
+                  reviewingProposal.status === 'applied' || reviewingProposal.status === 'partially_applied'
+                    ? 'hw-badge-local'
+                    : reviewingProposal.status === 'conflict' || reviewingProposal.status === 'rejected'
+                      ? 'hw-badge-error'
+                      : 'hw-badge-accent'
+                }`}
+              >
+                {reviewingProposal.status}
+              </span>
               <span style={{ fontWeight: 600 }}>{reviewingProposal.summary}</span>
             </div>
             <div style={{ display: 'flex', gap: 6 }}>

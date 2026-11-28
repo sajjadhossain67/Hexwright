@@ -22,15 +22,15 @@ function resolveDbPath(): string {
 function getTitleBarOverlay(theme: 'glass-dark' | 'glass-light') {
   if (theme === 'glass-light') {
     return {
-      color: '#eef1f600',
-      symbolColor: '#1a1f2e',
-      height: 38
+      color: '#edf1f700',
+      symbolColor: '#141926',
+      height: 44
     };
   }
   return {
-    color: '#0e101400',
-    symbolColor: '#e6eaf2',
-    height: 38
+    color: '#0a0c1000',
+    symbolColor: '#eef2f9',
+    height: 44
   };
 }
 

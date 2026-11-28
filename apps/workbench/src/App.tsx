@@ -837,7 +837,7 @@ export const App: React.FC = () => {
           </button>
           <button
             type="button"
-            className={`hw-btn hw-btn-icon ${zenMode ? 'hw-btn-primary' : ''}`}
+            className={`hw-btn hw-btn-icon ${zenMode ? 'hw-btn-active-glass' : ''}`}
             title="Toggle Zen Focus Mode"
             aria-label="Toggle Zen Mode"
             onClick={() => setZenMode((v) => !v)}
@@ -874,19 +874,29 @@ export const App: React.FC = () => {
             )}
           </button>
 
-          {/* Liquid Glass Dark / Light Quick Toggle */}
-          <button
-            type="button"
-            className="hw-btn"
-            aria-label="Toggle Liquid Glass theme"
-            onClick={() =>
-              void handleUpdatePreferences({ theme: preferences.theme === 'glass-dark' ? 'glass-light' : 'glass-dark' })
-            }
-            data-testid="btn-toggle-theme"
-          >
-            {preferences.theme === 'glass-dark' ? <Sun size={13} /> : <Moon size={13} />}
-            <span>{preferences.theme === 'glass-dark' ? 'Glass Light' : 'Glass Dark'}</span>
-          </button>
+          {/* Liquid Glass Dark / Light Segmented Model Switcher */}
+          <div className="hw-pill-segment" role="group" aria-label="Liquid Glass theme switcher">
+            <button
+              type="button"
+              className={preferences.theme === 'glass-dark' ? 'active' : ''}
+              aria-pressed={preferences.theme === 'glass-dark'}
+              title="Liquid Glass Dark"
+              onClick={() => void handleUpdatePreferences({ theme: 'glass-dark' })}
+              data-testid={preferences.theme === 'glass-light' ? 'btn-toggle-theme' : 'btn-theme-dark'}
+            >
+              <Moon size={11.5} /> Dark
+            </button>
+            <button
+              type="button"
+              className={preferences.theme === 'glass-light' ? 'active' : ''}
+              aria-pressed={preferences.theme === 'glass-light'}
+              title="Liquid Glass Light"
+              onClick={() => void handleUpdatePreferences({ theme: 'glass-light' })}
+              data-testid={preferences.theme === 'glass-dark' ? 'btn-toggle-theme' : 'btn-theme-light'}
+            >
+              <Sun size={11.5} /> Light
+            </button>
+          </div>
 
           <button
             type="button"
@@ -903,8 +913,9 @@ export const App: React.FC = () => {
 
           <button
             type="button"
-            className={`hw-btn hw-btn-icon ${agentOpen ? 'hw-btn-primary' : ''}`}
+            className={`hw-btn hw-btn-icon ${agentOpen ? 'hw-btn-active-glass' : ''}`}
             aria-label={`Toggle ${preferences.branding.agentName} panel`}
+            title={`Toggle ${preferences.branding.agentName} panel`}
             onClick={() => setAgentOpen((v) => !v)}
             data-testid="btn-toggle-malvek"
           >

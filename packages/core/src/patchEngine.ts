@@ -312,7 +312,15 @@ export class PatchEngine {
       checkpoint.completedAt = new Date().toISOString();
       this.storage.saveCheckpoint(checkpoint);
 
-      proposal.status = params.acceptedHunkIds ? 'partially_applied' : 'applied';
+      const allHunksAccepted =
+        !params.acceptedHunkIds ||
+        proposal.files.every((f) => {
+          const accepted = params.acceptedHunkIds?.[f.relativePath];
+          if (!accepted) return true;
+          const set = new Set(accepted);
+          return f.hunks.every((h) => set.has(h.id));
+        });
+      proposal.status = allHunksAccepted ? 'applied' : 'partially_applied';
       proposal.appliedAt = new Date().toISOString();
       this.storage.savePatchProposal(proposal);
       this.storage.recordApprovalDecision(proposal.runId, proposal.id, 'approved', 'proposal');

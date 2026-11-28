@@ -25,24 +25,30 @@ export function initMonacoOffline(): void {
     base: 'vs-dark',
     inherit: true,
     rules: [
-      { token: 'comment', foreground: '6e788a', fontStyle: 'italic' },
-      { token: 'keyword', foreground: 'df6d80', fontStyle: 'bold' },
-      { token: 'string', foreground: '8bd5a8' },
-      { token: 'number', foreground: 'e8b468' },
-      { token: 'type', foreground: '8ab8ff' },
-      { token: 'identifier', foreground: 'eef1f7' }
+      { token: 'comment', foreground: '6f7b90', fontStyle: 'italic' },
+      { token: 'keyword', foreground: 'e26e82', fontStyle: 'bold' },
+      { token: 'string', foreground: '86d9a8' },
+      { token: 'number', foreground: 'ebb86c' },
+      { token: 'type', foreground: '86b7ff' },
+      { token: 'identifier', foreground: 'f0f3f9' }
     ],
     colors: {
-      'editor.background': '#11141a',
-      'editor.foreground': '#eef1f7',
-      'editorLineNumber.foreground': '#555e6e',
-      'editorLineNumber.activeForeground': '#c9465b',
-      'editor.selectionBackground': '#a82e4244',
-      'editor.lineHighlightBackground': '#ffffff08',
-      'editorCursor.foreground': '#d8556a',
-      'editorGutter.background': '#11141a',
-      'diffEditor.insertedTextBackground': '#4cc38a22',
-      'diffEditor.removedTextBackground': '#ef4d5622'
+      'editor.background': '#0d1016',
+      'editor.foreground': '#f0f3f9',
+      'editorLineNumber.foreground': '#4f596b',
+      'editorLineNumber.activeForeground': '#cf4b61',
+      'editor.selectionBackground': '#a42c4048',
+      'editor.lineHighlightBackground': '#ffffff07',
+      'editorCursor.foreground': '#df5a70',
+      'editorGutter.background': '#0d1016',
+      'editorWidget.background': '#161a24',
+      'editorWidget.border': '#ffffff1e',
+      'scrollbarSlider.background': '#ffffff1a',
+      'scrollbarSlider.hoverBackground': '#ffffff2e',
+      'diffEditor.insertedTextBackground': '#4cc38a24',
+      'diffEditor.removedTextBackground': '#ef4d5624',
+      'diffEditor.insertedLineBackground': '#4cc38a12',
+      'diffEditor.removedLineBackground': '#ef4d5612'
     }
   });
 
@@ -50,24 +56,30 @@ export function initMonacoOffline(): void {
     base: 'vs',
     inherit: true,
     rules: [
-      { token: 'comment', foreground: '758094', fontStyle: 'italic' },
+      { token: 'comment', foreground: '717d92', fontStyle: 'italic' },
       { token: 'keyword', foreground: '962034', fontStyle: 'bold' },
-      { token: 'string', foreground: '186e46' },
-      { token: 'number', foreground: 'a35e08' },
-      { token: 'type', foreground: '1c54b8' },
-      { token: 'identifier', foreground: '141821' }
+      { token: 'string', foreground: '156f45' },
+      { token: 'number', foreground: 'a15c08' },
+      { token: 'type', foreground: '1954bd' },
+      { token: 'identifier', foreground: '121722' }
     ],
     colors: {
-      'editor.background': '#fbfcfe',
-      'editor.foreground': '#141821',
-      'editorLineNumber.foreground': '#8e98aa',
+      'editor.background': '#f9fbfe',
+      'editor.foreground': '#121722',
+      'editorLineNumber.foreground': '#8c96a8',
       'editorLineNumber.activeForeground': '#8e1f32',
-      'editor.selectionBackground': '#8e1f3228',
-      'editor.lineHighlightBackground': '#0f172a08',
+      'editor.selectionBackground': '#8e1f3226',
+      'editor.lineHighlightBackground': '#0f172a07',
       'editorCursor.foreground': '#8e1f32',
-      'editorGutter.background': '#fbfcfe',
-      'diffEditor.insertedTextBackground': '#16794c1d',
-      'diffEditor.removedTextBackground': '#c823331d'
+      'editorGutter.background': '#f9fbfe',
+      'editorWidget.background': '#ffffff',
+      'editorWidget.border': '#0f172a1c',
+      'scrollbarSlider.background': '#0f172a18',
+      'scrollbarSlider.hoverBackground': '#0f172a2c',
+      'diffEditor.insertedTextBackground': '#15774a1e',
+      'diffEditor.removedTextBackground': '#c823331e',
+      'diffEditor.insertedLineBackground': '#15774a0f',
+      'diffEditor.removedLineBackground': '#c823330f'
     }
   });
 }

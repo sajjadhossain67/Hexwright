@@ -251,6 +251,11 @@ describe('Orders Application Release Demonstration (End-to-End Acceptance)', () 
     // Start local static HTTP preview server for the Orders app
     const previewServer = http.createServer((req, res) => {
       const cleanPath = (req.url || '/').split('?')[0] === '/' ? '/index.html' : (req.url || '/').split('?')[0]!;
+      if (cleanPath === '/favicon.ico') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
       const abs = path.join(repoDir, cleanPath.replace(/^\/+/, ''));
       if (!fs.existsSync(abs)) {
         res.writeHead(404);
@@ -289,7 +294,6 @@ describe('Orders Application Release Demonstration (End-to-End Acceptance)', () 
       });
 
       // 1. Trigger a FAILING Playwright UI assertion BEFORE fix (clicking Export throws unimplemented error!)
-      console.log('[orders] step 1: beforeBrowser');
       const beforeBrowser = await backend.workflows.verifyBrowser({
         workspaceId: workspace.id,
         url: previewUrl,
@@ -304,7 +308,6 @@ describe('Orders Application Release Demonstration (End-to-End Acceptance)', () 
       expect(beforeBrowser.screenshotPath && fs.existsSync(beforeBrowser.screenshotPath)).toBe(true);
 
       // 2. Run TWO parallel tasks: Task A (CSV export in Git worktree) + Task B (read-only keyboard navigation review)
-      console.log('[orders] step 2: parallel tasks');
       const [exportTask, reviewTask] = await Promise.all([
         backend.workflows.startBackgroundTask({
           workspaceId: workspace.id,
@@ -345,7 +348,6 @@ describe('Orders Application Release Demonstration (End-to-End Acceptance)', () 
       expect(commentRes.revisedArtifact?.content).toContain('Preserve active sort order');
 
       // 4. Apply ONLY the export task (leaving review task unapplied) -> merges cleanly preserving uncommitted user edit!
-      console.log('[orders] step 4: applyBackgroundTask');
       const applyRes = await backend.workflows.applyBackgroundTask(exportTask.id);
       expect(applyRes.conflicts).toHaveLength(0);
       expect(applyRes.task.status).toBe('applied');
@@ -364,8 +366,7 @@ describe('Orders Application Release Demonstration (End-to-End Acceptance)', () 
       expect(unitTest.exitCode).toBe(0);
       expect(unitTest.stdout).toContain('ORDERS_CSV_EXPORT_TESTS_PASSED');
 
-      // 6. Exercise real CSV download in Playwright local preview & parse CSV to assert exact sorted row order!
-      console.log('[orders] step 6: afterBrowser');
+      // 6. Exercise real CSV download in Playwright local preview & parse CSV to assert exact filtered & sorted row order!
       const afterBrowser = await backend.workflows.verifyBrowser({
         workspaceId: workspace.id,
         url: previewUrl,
@@ -375,10 +376,11 @@ describe('Orders Application Release Demonstration (End-to-End Acceptance)', () 
           { type: 'click', selector: '#detail-link' },
           { type: 'assert_text', selector: 'h1', expected: 'Order Detail Page' },
           { type: 'goto', url: previewUrl },
-          { type: 'fill', selector: '#status-filter', value: 'paid' }, // ignored for select; use select via page or evaluate? Wait: use click/press or default asc!
+          { type: 'select', selector: '#status-filter', value: 'paid' },
+          { type: 'select', selector: '#sort-dir', value: 'desc' },
           { type: 'download', clickSelector: '#btn-export-csv', saveAs: 'filtered-orders.csv' },
           { type: 'assert_text', selector: '#export-status', expected: 'exported' }
-        ].filter((a) => a.type !== 'fill'), // select defaults to all + amount asc (150, 210, 320, 490)
+        ],
         screenshotName: 'orders-after-pass.png'
       });
 
@@ -386,11 +388,12 @@ describe('Orders Application Release Demonstration (End-to-End Acceptance)', () 
       expect(afterBrowser.consoleErrors).toHaveLength(0);
       expect(afterBrowser.downloadedFiles).toHaveLength(1);
       const csvLines = afterBrowser.downloadedFiles[0]!.contentPreview.trim().split(/\r?\n/);
-      expect(csvLines[0]).toBe('id,customer,status,amount');
-      expect(csvLines[1]).toBe('ORD-101,Grace,paid,150');
-      expect(csvLines[2]).toBe('ORD-102,Linus,pending,210');
-      expect(csvLines[3]).toBe('ORD-103,Ada,paid,320');
-      expect(csvLines[4]).toBe('ORD-104,Alan,paid,490');
+      expect(csvLines).toEqual([
+        'id,customer,status,amount',
+        'ORD-104,Alan,paid,490',
+        'ORD-103,Ada,paid,320',
+        'ORD-101,Grace,paid,150'
+      ]);
 
       // Attach final Walkthrough artifact linking diff + test output + browser evidence
       const walkthrough = backend.storage.createArtifact({
@@ -415,7 +418,6 @@ describe('Orders Application Release Demonstration (End-to-End Acceptance)', () 
       expect(history.some((h) => h.status === 'passed')).toBe(true);
 
       // 7. Rewind preview + execute selective rewind -> original uncommitted user edit MUST survive!
-      console.log('[orders] step 7: rewind + CLI');
       const rewindPrev = await backend.workflows.previewRewind(exportTask.proposalId!);
       expect(rewindPrev.externalEffectsOutsideCheckpoint.length).toBeGreaterThan(0);
 
@@ -434,6 +436,7 @@ describe('Orders Application Release Demonstration (End-to-End Acceptance)', () 
       expect(cliCheck.stdout).toContain(`Session: ${sessionId}`);
     } finally {
       await backend.shutdown().catch(() => {});
+      previewServer.closeAllConnections?.();
       previewServer.close();
     }
   }, 60_000);

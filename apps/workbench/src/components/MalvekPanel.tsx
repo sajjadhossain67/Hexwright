@@ -195,9 +195,9 @@ export const MalvekPanel: React.FC<MalvekPanelProps> = ({
       </div>
 
       {/* Mode Switcher & Model Selector Bar */}
-      <div style={{ padding: '8px 10px', borderBottom: '1px solid var(--hw-border)', display: 'flex', flexDirection: 'column', gap: 8 }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-          <div className="hw-pill-segment" role="tablist" aria-label="Agent mode">
+      <div style={{ padding: '9px 12px', borderBottom: '1px solid var(--hw-hairline)', display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <div className="hw-pill-segment" role="tablist" aria-label="Agent mode" style={{ flexShrink: 0 }}>
             {(['ask', 'plan', 'build'] as AgentMode[]).map((m) => (
               <button
                 key={m}
@@ -216,7 +216,7 @@ export const MalvekPanel: React.FC<MalvekPanelProps> = ({
           {sessions.length > 0 && (
             <select
               className="hw-select"
-              style={{ width: 138, padding: '4px 6px', fontSize: 11.5 }}
+              style={{ flex: 1, minWidth: 0, padding: '4px 8px', fontSize: 11.5 }}
               aria-label="Session history"
               value={activeSessionId ?? ''}
               onChange={(e) => e.target.value && onSelectSession(e.target.value)}
@@ -224,7 +224,7 @@ export const MalvekPanel: React.FC<MalvekPanelProps> = ({
               <option value="">New Session</option>
               {sessions.map((s) => (
                 <option key={s.id} value={s.id}>
-                  {s.title.slice(0, 26)}
+                  {s.title}
                 </option>
               ))}
             </select>
@@ -487,17 +487,7 @@ export const MalvekPanel: React.FC<MalvekPanelProps> = ({
       </div>
 
       {/* Composer + Outgoing Context Disclosure */}
-      <form
-        onSubmit={handleSubmit}
-        style={{
-          borderTop: '1px solid var(--hw-border)',
-          padding: 10,
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 8,
-          background: 'var(--hw-glass-subtle)'
-        }}
-      >
+      <form onSubmit={handleSubmit} className="hw-composer-dock">
         {/* Local-to-Hosted Switch Preview Confirmation */}
         {pendingHostedConfirm && contextPreview && (
           <div className="hw-banner-warn" style={{ display: 'flex', flexDirection: 'column', gap: 6 }} data-testid="hosted-switch-warning">

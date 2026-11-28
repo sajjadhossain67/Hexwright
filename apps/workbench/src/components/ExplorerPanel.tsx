@@ -173,11 +173,9 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({
       return (
         <div key={node.relativePath}>
           <div
+            className="hw-tree-item-wrap"
             style={{
-              display: 'flex',
-              alignItems: 'center',
-              paddingLeft: `${depth * 14 + 4}px`,
-              gap: 2
+              paddingLeft: `${depth * 14 + 4}px`
             }}
           >
             <button
@@ -202,33 +200,35 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({
               </span>
               {isDirty && <span className="hw-dirty-dot" aria-label="Unsaved changes" />}
             </button>
-            <button
-              type="button"
-              className="hw-btn hw-btn-ghost hw-btn-icon"
-              style={{ width: 22, height: 22, opacity: 0.65 }}
-              aria-label={`Rename ${node.name}`}
-              title="Rename"
-              onClick={(e) => {
-                e.stopPropagation();
-                setRenamingPath(node.relativePath);
-                setRenameValue(node.relativePath);
-              }}
-            >
-              <Pencil size={11} />
-            </button>
-            <button
-              type="button"
-              className="hw-btn hw-btn-ghost hw-btn-icon"
-              style={{ width: 22, height: 22, opacity: 0.65 }}
-              aria-label={`Delete ${node.name}`}
-              title="Delete"
-              onClick={(e) => {
-                e.stopPropagation();
-                void onDeleteEntry(node.relativePath);
-              }}
-            >
-              <Trash2 size={11} />
-            </button>
+            <div className="hw-tree-actions">
+              <button
+                type="button"
+                className="hw-btn hw-btn-ghost hw-btn-icon"
+                style={{ width: 22, height: 22 }}
+                aria-label={`Rename ${node.name}`}
+                title="Rename"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setRenamingPath(node.relativePath);
+                  setRenameValue(node.relativePath);
+                }}
+              >
+                <Pencil size={11} />
+              </button>
+              <button
+                type="button"
+                className="hw-btn hw-btn-ghost hw-btn-icon"
+                style={{ width: 22, height: 22 }}
+                aria-label={`Delete ${node.name}`}
+                title="Delete"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void onDeleteEntry(node.relativePath);
+                }}
+              >
+                <Trash2 size={11} />
+              </button>
+            </div>
           </div>
           {isDir && isOpen && node.children && renderNodes(node.children, depth + 1)}
         </div>
