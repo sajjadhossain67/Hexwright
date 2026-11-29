@@ -187,8 +187,8 @@ export class AnthropicMessagesAdapter implements ProviderAdapter {
         return res;
       },
       {
-        maxRetries: 2,
-        baseDelayMs: 250,
+        maxRetries: ctx.profile.isLocal ? 5 : 2,
+        baseDelayMs: ctx.profile.isLocal ? 500 : 250,
         signal: ctx.signal,
         isRetryable: (err) => err instanceof HexwrightError && err.retryable
       }

@@ -190,13 +190,13 @@ Mode: BUILD (text-emulated tools — native tool calling is unavailable for this
   }
 
   return `${base}
-Mode: BUILD.
-- Default to action: inspect, implement, run the relevant checks, diagnose failures, and iterate until the request is complete or a concrete blocker remains.
-- Inspect files with read_file (supports start_line/end_line), search_files (supports regex), and list_files as needed.
-- To modify an existing file, prefer \`edit_file\` (surgical search-and-replace) so unrelated lines stay untouched.
-- To create a new file or rewrite a small file, use \`write_file\`. To delete a file, use \`delete_file\`. To edit multiple files in one atomic transaction, use \`propose_patch\`.
+Mode: BUILD (autonomous file-editing mode).
+- CRITICAL RULE: NEVER reply with a prose checklist of changes you "should" make or partial placeholder snippets like "# Rest of the code...". You MUST actually call tools to inspect real workspace files and write real edits to disk.
+- If the target source files are not in your context yet, call \`list_files\` or \`read_file\` FIRST to inspect the real codebase — never guess file paths or invent code without reading the files.
+- To modify an existing file, call \`edit_file\` (surgical search-and-replace) so unrelated lines stay untouched.
+- To create a new file or rewrite a small file, call \`write_file\`. To delete a file, call \`delete_file\`. To edit multiple files in one atomic transaction, call \`propose_patch\`.
 - Always preserve unrelated user edits and never include line-number prefixes in file contents.
-- Verify changes using \`run_task\`. In Workspace Automation it can run configured tasks or direct commands inside the workspace. Always report the actual captured command output and exit code; never claim a test passed without executing it.`;
+- Verify changes using \`run_task\` when tests/linters exist. Do NOT run \`git init\`, \`git add\`, or \`git commit\` unless explicitly asked by the user. Always report the actual captured command output and exit code; never claim a test passed without executing it.`;
 }
 
 export class MalvekAgent {
@@ -382,7 +382,13 @@ export class MalvekAgent {
     const tasks: TaskExecutionResult[] = [];
     let accumulatedUsage: TokenUsage | null = null;
     const dedupCache = new Map<string, string>();
+    const failedToolCounts = new Map<string, number>();
+    let consecutiveFailedToolCalls = 0;
+    let turnsWithoutNewEditAfterProposal = 0;
     let patchFormatRecoveryAttempts = 0;
+    let noEditRecoveryAttempts = 0;
+    const buildRequiresEdits = request.mode === 'build' &&
+      /\b(?:fix|edit|implement|create|add|update|change|remove|delete|refactor|rewrite|write|build|make|develop|generate|production[ -]?ready)\b/i.test(request.prompt);
 
     try {
       for (let turn = 0; turn < MAX_AGENT_TURNS; turn++) {
@@ -499,6 +505,24 @@ export class MalvekAgent {
               });
               continue;
             }
+
+            if (buildRequiresEdits && proposals.length === 0 && noEditRecoveryAttempts < 2) {
+              noEditRecoveryAttempts++;
+              conversation.push({ role: 'assistant', content: turnText });
+              conversation.push({
+                role: 'user',
+                content: 'This is Build mode, but you have not changed any workspace file. Do not return another explanation or sample. Inspect any remaining context you need, then use edit_file, write_file, delete_file, or propose_patch to implement the requested change in the real workspace. After editing, run the relevant verification command.'
+              });
+              continue;
+            }
+
+            if (buildRequiresEdits && proposals.length === 0) {
+              throw new HexwrightError(
+                'PROVIDER_PROTOCOL_ERROR',
+                `The selected model completed Build mode without emitting a usable file edit after ${noEditRecoveryAttempts + 1} attempts. Try a stronger coding model or explicitly name the target file.`,
+                { retryable: true }
+              );
+            }
           }
 
           persistAndEmitRun({
@@ -527,6 +551,7 @@ export class MalvekAgent {
         );
 
         let pausedForApproval = false;
+        let breakDueToRepeatedFailures = false;
 
         for (const tc of turnToolCalls) {
           if (controller.signal.aborted) {
@@ -567,6 +592,28 @@ export class MalvekAgent {
             continue;
           }
 
+          const priorFailCount = failedToolCounts.get(dedupKey) ?? 0;
+          if (priorFailCount >= 2) {
+            logEntry.status = 'deduplicated';
+            logEntry.resultSummary = `Stopped repeating failing tool call "${tc.name}" after ${priorFailCount} failures.`;
+            this.storage.saveToolCall(logEntry);
+            this.emitEvent({ type: 'run_tool_call', runId: run.id, toolCall: logEntry });
+            consecutiveFailedToolCalls++;
+            if (proposals.length > 0 || consecutiveFailedToolCalls >= 3) {
+              breakDueToRepeatedFailures = true;
+              break;
+            }
+            const stopMsg = JSON.stringify({
+              error: `Tool "${tc.name}" with these exact arguments already failed ${priorFailCount} times. Do NOT call it again.`
+            });
+            conversation.push(
+              isTextEmbeddedBatch
+                ? { role: 'user', content: `[Tool ${tc.name} result]: ${stopMsg}` }
+                : { role: 'tool', toolCallId: tc.id, toolName: tc.name, content: stopMsg }
+            );
+            continue;
+          }
+
           const toolResult = await this.executeBrokeredTool({
             tc,
             logEntry,
@@ -582,6 +629,16 @@ export class MalvekAgent {
             }
           });
 
+          if (logEntry.status === 'failed' || logEntry.status === 'denied') {
+            failedToolCounts.set(dedupKey, priorFailCount + 1);
+            consecutiveFailedToolCalls++;
+            if (consecutiveFailedToolCalls >= 4 && proposals.length > 0) {
+              breakDueToRepeatedFailures = true;
+            }
+          } else {
+            consecutiveFailedToolCalls = 0;
+          }
+
           if (isIdempotentMutation) dedupCache.set(dedupKey, toolResult);
           if (isTextEmbeddedBatch) {
             conversation.push({
@@ -595,6 +652,33 @@ export class MalvekAgent {
               toolName: tc.name,
               content: toolResult
             });
+          }
+
+          if (breakDueToRepeatedFailures) {
+            break;
+          }
+        }
+
+        if (breakDueToRepeatedFailures) {
+          persistAndEmitRun({
+            status: 'completed',
+            usage: accumulatedUsage,
+            finishedAt: new Date().toISOString()
+          });
+          break;
+        }
+
+        const editToolNames = new Set(['propose_patch', 'edit_file', 'write_file', 'delete_file']);
+        const madeEditThisTurn = turnToolCalls.some((t) => editToolNames.has(t.name));
+        if (proposals.length > 0) {
+          turnsWithoutNewEditAfterProposal = madeEditThisTurn ? 0 : turnsWithoutNewEditAfterProposal + 1;
+          if (profile.isLocal && turnsWithoutNewEditAfterProposal >= 3) {
+            persistAndEmitRun({
+              status: 'completed',
+              usage: accumulatedUsage,
+              finishedAt: new Date().toISOString()
+            });
+            break;
           }
         }
 

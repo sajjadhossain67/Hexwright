@@ -633,6 +633,36 @@ describe('Core Malvek agent loop, two-file regression, selective undo, conflicts
       const hasTool = (body.messages ?? []).some((m) => m.role === 'tool');
       res.writeHead(200, { 'Content-Type': 'application/json' });
 
+      if (allUserText.includes('RECOVER_PROSE_ONLY')) {
+        const receivedBuildNudge = (body.messages ?? []).some(
+          (m) => m.role === 'user' && m.content.includes('This is Build mode')
+        );
+        if (hasTool) {
+          res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'Implemented and verified.' } }] }));
+        } else if (receivedBuildNudge) {
+          res.end(JSON.stringify({
+            choices: [{
+              finish_reason: 'tool_calls',
+              message: {
+                role: 'assistant',
+                content: 'Implementing now.',
+                tool_calls: [{
+                  id: 'tc_recovered_write',
+                  type: 'function',
+                  function: {
+                    name: 'write_file',
+                    arguments: JSON.stringify({ path: 'src/recovered.mjs', content: 'export const recovered = true;\n' })
+                  }
+                }]
+              }
+            }]
+          }));
+        } else {
+          res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'Here is a detailed explanation but no edit.' } }] }));
+        }
+        return;
+      }
+
       if (allUserText.includes('TEXT_EMULATED_READ')) {
         const hasEmulatedResult = (body.messages ?? []).some(
           (m) => m.role === 'user' && m.content.startsWith('[Tool read_file result]')
@@ -822,7 +852,7 @@ describe('Core Malvek agent loop, two-file regression, selective undo, conflicts
         openBuffers: [],
         confirmedHostedSwitch: false
       });
-      expect(directCommandRes.run.status).toBe('completed');
+      expect({ status: directCommandRes.run.status, error: directCommandRes.run.error }).toEqual({ status: 'completed', error: null });
       expect(directCommandRes.tasks).toHaveLength(1);
       expect(directCommandRes.tasks[0]?.stdout).toBe('direct-command-ok');
       expect(directCommandRes.tasks[0]?.exitCode).toBe(0);
@@ -850,6 +880,22 @@ describe('Core Malvek agent loop, two-file regression, selective undo, conflicts
       const emulatedLogs = backend.storage.listToolCallsForRun(emulatedRes.run.id);
       expect(emulatedRes.run.status).toBe('completed');
       expect(emulatedLogs.some((entry) => entry.toolName === 'read_file' && entry.status === 'executed')).toBe(true);
+
+      const recoveredFromProse = await backend.startRun({
+        workspaceId: workspace.id,
+        mode: 'build',
+        prompt: 'RECOVER_PROSE_ONLY create the requested module',
+        providerProfileId: profile.id,
+        modelId: 'surgical-coder',
+        referencedFiles: [],
+        pinnedFiles: [],
+        excludedFiles: [],
+        openBuffers: [],
+        confirmedHostedSwitch: false
+      });
+      expect(recoveredFromProse.run.status).toBe('completed');
+      expect(recoveredFromProse.proposals).toHaveLength(1);
+      expect(fs.readFileSync(path.join(repoDir, 'src', 'recovered.mjs'), 'utf8')).toContain('recovered = true');
 
       // Selective undo on delete_file restores the deleted file from WAL checkpoint!
       const delProposal = res.proposals[2]!;

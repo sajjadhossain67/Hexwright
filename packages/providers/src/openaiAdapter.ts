@@ -205,8 +205,10 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         return res;
       },
       {
-        maxRetries: 2,
-        baseDelayMs: 250,
+        // Local runtimes commonly drop the listener briefly while loading or evicting a
+        // model. Give them enough time to recover without making hosted failures sluggish.
+        maxRetries: ctx.profile.isLocal ? 5 : 2,
+        baseDelayMs: ctx.profile.isLocal ? 500 : 250,
         signal: ctx.signal,
         isRetryable: (err) => err instanceof HexwrightError && err.retryable
       }

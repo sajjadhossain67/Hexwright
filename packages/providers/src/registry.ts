@@ -106,6 +106,27 @@ function tryNormalizeToolCallObject(raw: unknown): ToolCallRequest | null {
   if (name === 'list_files' && parsedArgs.directory === undefined && typeof parsedArgs.path === 'string') {
     parsedArgs.directory = parsedArgs.path;
   }
+  if (
+    (name === 'read_file' || name === 'edit_file' || name === 'write_file' || name === 'delete_file') &&
+    parsedArgs.path === undefined
+  ) {
+    const altPath = parsedArgs.file_path ?? parsedArgs.filepath ?? parsedArgs.file ?? parsedArgs.filename;
+    if (typeof altPath === 'string') parsedArgs.path = altPath;
+  }
+  if (name === 'edit_file') {
+    if (parsedArgs.old_string === undefined) {
+      const altOld = parsedArgs.old_text ?? parsedArgs.old_content ?? parsedArgs.search ?? parsedArgs.find;
+      if (typeof altOld === 'string') parsedArgs.old_string = altOld;
+    }
+    if (parsedArgs.new_string === undefined) {
+      const altNew = parsedArgs.new_text ?? parsedArgs.new_content ?? parsedArgs.replace ?? parsedArgs.replacement;
+      if (typeof altNew === 'string') parsedArgs.new_string = altNew;
+    }
+  }
+  if (name === 'write_file' && parsedArgs.content === undefined) {
+    const altContent = parsedArgs.text ?? parsedArgs.code ?? parsedArgs.body;
+    if (typeof altContent === 'string') parsedArgs.content = altContent;
+  }
   argsJson = JSON.stringify(parsedArgs);
 
   return {
@@ -151,9 +172,44 @@ export function extractTextEmbeddedToolCalls(rawText: string): ToolCallRequest[]
     candidateJsonStrings.push(JSON.stringify({ name: match[1], arguments: match[2] }));
   }
 
-  // 4. Raw JSON object if entire response is JSON
-  if (candidateJsonStrings.length === 0 && (cleaned.startsWith('{') || cleaned.startsWith('['))) {
-    candidateJsonStrings.push(cleaned);
+  // 4. Raw JSON object if entire response is JSON, or inline balanced JSON tool-call object inside prose
+  if (candidateJsonStrings.length === 0) {
+    if (cleaned.startsWith('{') || cleaned.startsWith('[')) {
+      candidateJsonStrings.push(cleaned);
+    } else if (cleaned.includes('"name"') && (cleaned.includes('"arguments"') || cleaned.includes('"parameters"'))) {
+      let depth = 0;
+      let start = -1;
+      let inStr = false;
+      let esc = false;
+      for (let i = 0; i < cleaned.length; i++) {
+        const ch = cleaned[i]!;
+        if (inStr) {
+          if (esc) {
+            esc = false;
+          } else if (ch === '\\') {
+            esc = true;
+          } else if (ch === '"') {
+            inStr = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inStr = true;
+        } else if (ch === '{') {
+          if (depth === 0) start = i;
+          depth++;
+        } else if (ch === '}') {
+          depth--;
+          if (depth === 0 && start >= 0) {
+            const slice = cleaned.slice(start, i + 1);
+            if (slice.includes('"name"')) {
+              candidateJsonStrings.push(slice);
+            }
+            start = -1;
+          }
+        }
+      }
+    }
   }
 
   for (const jsonStr of candidateJsonStrings) {

@@ -41,6 +41,28 @@ interface CandidateChunk {
   priority: number;
 }
 
+const BINARY_FILE_EXTENSIONS = new Set([
+  '.pdf', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.bmp', '.svgz',
+  '.exe', '.dll', '.so', '.dylib', '.bin', '.o', '.a', '.lib',
+  '.zip', '.tar', '.gz', '.tgz', '.bz2', '.xz', '.7z', '.rar',
+  '.woff', '.woff2', '.ttf', '.otf', '.eot',
+  '.mp4', '.mp3', '.wav', '.ogg', '.webm', '.avi', '.mov',
+  '.sqlite', '.sqlite3', '.db', '.pyc', '.pyo', '.class', '.jar', '.wasm'
+]);
+
+function isBinaryFilePath(relPath: string): boolean {
+  const dotIdx = relPath.lastIndexOf('.');
+  if (dotIdx < 0) return false;
+  return BINARY_FILE_EXTENSIONS.has(relPath.slice(dotIdx).toLowerCase());
+}
+
+function isLikelyBinaryContent(content: string): boolean {
+  if (!content) return false;
+  if (content.startsWith('%PDF-')) return true;
+  const sample = content.slice(0, 2048);
+  return sample.includes('\0');
+}
+
 export class ContextAssembler {
   constructor(private readonly fs: WorkspaceFileSystem) {}
 
@@ -111,7 +133,7 @@ export class ContextAssembler {
     ) => {
       const rel = normalizeRelativePath(rawRel);
       if (!rel || seenPaths.has(rel)) return;
-      if (excludedSet.has(rel) || isIgnored(rel)) {
+      if (excludedSet.has(rel) || isIgnored(rel) || (!pinned && isBinaryFilePath(rel))) {
         excludedByRules.push(rel);
         return;
       }
@@ -134,11 +156,24 @@ export class ContextAssembler {
         }
       }
 
-      const numbered = content
+      if (!pinned && isLikelyBinaryContent(content)) {
+        excludedByRules.push(rel);
+        return;
+      }
+
+      const maxNonPinnedFileChars = Math.max(4000, Math.floor(budgetChars * 0.35));
+      let displayContent = content;
+      let truncatedNote = '';
+      if (!pinned && displayContent.length > maxNonPinnedFileChars) {
+        displayContent = displayContent.slice(0, maxNonPinnedFileChars);
+        truncatedNote = `\n... [truncated ${content.length - maxNonPinnedFileChars} chars — use read_file(path="${rel}", start_line=..., end_line=...) to inspect the rest]`;
+      }
+
+      const numbered = displayContent
         .split(/\r?\n/)
         .map((line, idx) => `${idx + 1}: ${line}`)
         .join('\n');
-      const rendered = `## File: ${rel}${isDirty ? ` (unsaved buffer v${version})` : ''}\n\`\`\`\n${numbered}\n\`\`\``;
+      const rendered = `## File: ${rel}${isDirty ? ` (unsaved buffer v${version})` : ''}\n\`\`\`\n${numbered}${truncatedNote}\n\`\`\``;
       candidates.push({
         priority,
         rendered,
@@ -188,7 +223,7 @@ export class ContextAssembler {
         const treeSample = allFiles.slice(0, 120).join('\n');
         const renderedTree = `## Workspace File Tree (${allFiles.length} files)\n\`\`\`\n${treeSample}${allFiles.length > 120 ? '\n...(truncated)' : ''}\n\`\`\``;
         candidates.push({
-          priority: 5.2,
+          priority: 1.5,
           rendered: renderedTree,
           item: {
             id: 'ctx_workspace_tree',

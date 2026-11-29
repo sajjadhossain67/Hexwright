@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import fsSync from 'node:fs';
-import { applyPatch as applyUnifiedDiff, createTwoFilesPatch, structuredPatch } from 'diff';
+import { applyPatch as applyUnifiedDiff, createTwoFilesPatch, parsePatch, structuredPatch } from 'diff';
 import {
   FilePatch,
   HexwrightError,
@@ -218,7 +218,15 @@ export class PatchEngine {
         proposedContent = applySearchReplaceBlocks(originalContent, edit.searchReplaces, rel);
         kind = 'modify';
       } else if (edit.unifiedDiff && edit.content === undefined) {
-        const applied = applyUnifiedDiff(originalContent, edit.unifiedDiff);
+        const parsedDiffs = parsePatch(edit.unifiedDiff);
+        const matchingDiff =
+          parsedDiffs.find((d) => {
+            const candidate = normalizeRelativePath(
+              (d.newFileName ?? d.oldFileName ?? '').replace(/^[ab]\//, '')
+            );
+            return candidate === rel;
+          }) ?? parsedDiffs[0];
+        const applied = matchingDiff ? applyUnifiedDiff(originalContent, matchingDiff) : false;
         if (applied === false) {
           throw new HexwrightError(
             'FILE_CONFLICT',
