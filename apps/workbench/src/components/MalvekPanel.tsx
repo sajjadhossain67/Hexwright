@@ -49,7 +49,10 @@ const MessageBody: React.FC<{
       parts.push({ type: 'text', value: content.slice(lastIdx, m.index) });
     }
     const info = (m[1] || '').trim();
-    const pathMatch = /path=["']([^"']+)["']/.exec(info) || /[:\s]([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,10})$/.exec(info);
+    const pathMatch =
+      /path=["']([^"']+)["']/.exec(info) ||
+      /:\s*([A-Za-z0-9_./ -]+\.[A-Za-z0-9]{1,10})$/.exec(info) ||
+      /\s([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,10})$/.exec(info);
     const lang = info.split(/[\s:]/)[0] || 'code';
     parts.push({
       type: 'code',

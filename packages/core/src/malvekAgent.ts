@@ -14,7 +14,7 @@ import {
   WorkbenchEvent,
   WorkspaceSettings
 } from '@hexwright/contracts';
-import { parseTextOnlyPatchProposals, ProviderRegistry } from '@hexwright/providers';
+import { extractTextEmbeddedToolCalls, parseTextOnlyPatchProposals, ProviderRegistry } from '@hexwright/providers';
 import { IsolatedTaskRunner, LocalInferenceManager, normalizeRelativePath, WorkspaceFileSystem } from '@hexwright/runtime';
 import { HexwrightStorage } from '@hexwright/storage';
 import { ContextAssembler } from './contextAssembler.js';
@@ -412,6 +412,15 @@ export class MalvekAgent {
           }
         }
 
+        if (turnToolCalls.length === 0 && supportsTools && turnText.trim().length > 0) {
+          // Many local servers (Ollama qwen2.5-coder, qwen3, llama3, deepseek) emit tool calls as
+          // ```json {"name": "...", "arguments": {...}} ``` or <tool_call>...</tool_call> inside text content.
+          const extracted = extractTextEmbeddedToolCalls(turnText);
+          if (extracted.length > 0) {
+            turnToolCalls.push(...extracted);
+          }
+        }
+
         if (turnToolCalls.length === 0) {
           // If Build mode & text-only model (or model emitted a code/diff/SEARCH-REPLACE patch block), parse reviewable patches!
           if (request.mode === 'build' && turnText.trim().length > 0 && workspace.approvalMode !== 'read-only') {
@@ -471,12 +480,22 @@ export class MalvekAgent {
           break;
         }
 
-        // Record assistant message with tool calls
-        conversation.push({
-          role: 'assistant',
-          content: turnText,
-          toolCalls: turnToolCalls
-        });
+        const isTextEmbeddedBatch =
+          turnToolCalls.length > 0 && turnToolCalls.every((t) => t.id.startsWith('tc_text_'));
+
+        // Record assistant message with tool calls (avoid synthetic tool_calls payload for text-embedded models)
+        conversation.push(
+          isTextEmbeddedBatch
+            ? {
+                role: 'assistant',
+                content: turnText
+              }
+            : {
+                role: 'assistant',
+                content: turnText,
+                toolCalls: turnToolCalls
+              }
+        );
 
         let pausedForApproval = false;
 
@@ -502,12 +521,19 @@ export class MalvekAgent {
             logEntry.resultSummary = 'Duplicate tool call deduplicated; returned cached result.';
             this.storage.saveToolCall(logEntry);
             this.emitEvent({ type: 'run_tool_call', runId: run.id, toolCall: logEntry });
-            conversation.push({
-              role: 'tool',
-              toolCallId: tc.id,
-              toolName: tc.name,
-              content: dedupCache.get(dedupKey)!
-            });
+            if (isTextEmbeddedBatch) {
+              conversation.push({
+                role: 'user',
+                content: `[Tool ${tc.name} result]: ${dedupCache.get(dedupKey)!}`
+              });
+            } else {
+              conversation.push({
+                role: 'tool',
+                toolCallId: tc.id,
+                toolName: tc.name,
+                content: dedupCache.get(dedupKey)!
+              });
+            }
             continue;
           }
 
@@ -527,17 +553,38 @@ export class MalvekAgent {
           });
 
           dedupCache.set(dedupKey, toolResult);
-          conversation.push({
-            role: 'tool',
-            toolCallId: tc.id,
-            toolName: tc.name,
-            content: toolResult
-          });
+          if (isTextEmbeddedBatch) {
+            conversation.push({
+              role: 'user',
+              content: `[Tool ${tc.name} result]: ${toolResult}`
+            });
+          } else {
+            conversation.push({
+              role: 'tool',
+              toolCallId: tc.id,
+              toolName: tc.name,
+              content: toolResult
+            });
+          }
         }
 
         if (pausedForApproval) {
           persistAndEmitRun({
             status: 'awaiting_approval',
+            usage: accumulatedUsage,
+            finishedAt: new Date().toISOString()
+          });
+          break;
+        }
+
+        const editToolNames = new Set(['propose_patch', 'edit_file', 'write_file', 'delete_file']);
+        if (
+          isTextEmbeddedBatch &&
+          proposals.length > 0 &&
+          turnToolCalls.every((t) => editToolNames.has(t.name))
+        ) {
+          persistAndEmitRun({
+            status: 'completed',
             usage: accumulatedUsage,
             finishedAt: new Date().toISOString()
           });

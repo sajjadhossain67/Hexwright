@@ -177,9 +177,46 @@ export class ContextAssembler {
       );
     }
 
-    // 6. Relevant repository matches from prompt keywords (best-effort)
+    // 6. Workspace File Tree Overview + Filename Matches (e.g. PRD, PLAN, README, entrypoints)
     const keywords = this.extractKeywords(input.prompt);
-    for (const kw of keywords.slice(0, 2)) {
+    try {
+      const allFiles = (await this.fs.listAllFiles(input.workspace.rootPath, [...input.workspace.excludedPaths, ...input.excludedFiles]))
+        .map(normalizeRelativePath)
+        .filter((f) => !excludedSet.has(f) && !isIgnored(f));
+
+      if (allFiles.length > 0) {
+        const treeSample = allFiles.slice(0, 120).join('\n');
+        const renderedTree = `## Workspace File Tree (${allFiles.length} files)\n\`\`\`\n${treeSample}${allFiles.length > 120 ? '\n...(truncated)' : ''}\n\`\`\``;
+        candidates.push({
+          priority: 5.2,
+          rendered: renderedTree,
+          item: {
+            id: 'ctx_workspace_tree',
+            kind: 'instructions',
+            pinned: false,
+            estimatedChars: renderedTree.length,
+            reason: `Workspace file map (${Math.min(120, allFiles.length)} paths)`
+          }
+        });
+
+        // Match prompt keywords against filenames (e.g. "prd" -> "PRD-extracted.txt", "plan" -> "PLAN.md")
+        const lowerKws = keywords.map((k) => k.toLowerCase());
+        const filenameMatches = allFiles.filter((rel) => {
+          const base = rel.split('/').pop()?.toLowerCase() ?? '';
+          if (base.endsWith('.pdf') || base.endsWith('.png') || base.endsWith('.jpg') || base.endsWith('.exe')) return false;
+          return lowerKws.some((kw) => base.includes(kw) || rel.toLowerCase().includes(kw));
+        });
+
+        for (const matchedFile of filenameMatches.slice(0, 4)) {
+          await addFile(matchedFile, 'referenced_file', false, 5.5, 'Filename matched prompt keyword');
+        }
+      }
+    } catch {
+      // ignore file list error
+    }
+
+    // 7. Relevant repository content matches from prompt keywords (best-effort)
+    for (const kw of keywords.slice(0, 3)) {
       const matches = await this.fs.searchProject(input.workspace.rootPath, kw, {
         maxResults: 8,
         excludedPaths: [...input.workspace.excludedPaths, ...input.excludedFiles]
@@ -271,12 +308,13 @@ export class ContextAssembler {
   private extractKeywords(prompt: string): string[] {
     const stop = new Set([
       'the', 'and', 'for', 'with', 'this', 'that', 'from', 'into', 'have', 'please',
-      'explain', 'fix', 'bug', 'test', 'code', 'file', 'function', 'make', 'update', 'change', 'what', 'does'
+      'explain', 'fix', 'bug', 'test', 'code', 'file', 'files', 'function', 'make', 'update',
+      'change', 'what', 'does', 'edit', 'add', 'level', 'per', 'according', 'grade', 'ready'
     ]);
     const tokens = prompt
       .replace(/[^A-Za-z0-9_.-]+/g, ' ')
       .split(/\s+/)
-      .filter((t) => t.length >= 4 && !stop.has(t.toLowerCase()));
+      .filter((t) => t.length >= 3 && !stop.has(t.toLowerCase()));
     return [...new Set(tokens)];
   }
 }

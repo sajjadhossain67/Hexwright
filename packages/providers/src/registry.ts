@@ -1,4 +1,5 @@
-import { HexwrightError } from '@hexwright/contracts';
+import crypto from 'node:crypto';
+import { HexwrightError, ToolCallRequest } from '@hexwright/contracts';
 import { ProviderAdapter } from './adapter.js';
 import { AnthropicMessagesAdapter } from './anthropicAdapter.js';
 import { CustomExampleProtocolAdapter } from './customExampleAdapter.js';
@@ -11,25 +12,177 @@ export interface ParsedTextPatchEdit {
   searchReplaces?: Array<{ search: string; replace: string }>;
 }
 
+const KNOWN_MALVEK_TOOLS = new Set([
+  'read_file',
+  'list_files',
+  'search_files',
+  'edit_file',
+  'write_file',
+  'delete_file',
+  'propose_patch',
+  'run_task'
+]);
+
 function looksLikeWorkspaceFilePath(candidate: string): boolean {
   const clean = candidate.trim().replace(/^['"`]|['"`]$/g, '');
-  if (!clean || clean.length > 220 || clean.includes(' ') || clean.startsWith('http://') || clean.startsWith('https://')) {
+  if (!clean || clean.length > 220 || clean.startsWith('http://') || clean.startsWith('https://')) {
     return false;
   }
-  return /^(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10}$/.test(clean);
+  return /^(?:[A-Za-z0-9_. -]+\/)*[A-Za-z0-9_. -]+\.[A-Za-z0-9]{1,10}$/.test(clean);
+}
+
+function tryNormalizeToolCallObject(raw: unknown): ToolCallRequest | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+
+  // Support { name, arguments }, { tool, arguments }, { function: { name, arguments } }
+  const fnObj = obj.function && typeof obj.function === 'object' ? (obj.function as Record<string, unknown>) : null;
+  const rawName =
+    typeof obj.name === 'string'
+      ? obj.name
+      : typeof obj.tool === 'string'
+        ? obj.tool
+        : typeof fnObj?.name === 'string'
+          ? fnObj.name
+          : '';
+  const name = rawName.trim();
+  if (!KNOWN_MALVEK_TOOLS.has(name)) return null;
+
+  const rawArgs =
+    obj.arguments !== undefined
+      ? obj.arguments
+      : obj.parameters !== undefined
+        ? obj.parameters
+        : obj.input !== undefined
+          ? obj.input
+          : fnObj?.arguments !== undefined
+            ? fnObj.arguments
+            : {};
+
+  let parsedArgs: Record<string, unknown> = {};
+  let argsJson = '{}';
+  if (typeof rawArgs === 'string') {
+    argsJson = rawArgs;
+    try {
+      const p = JSON.parse(rawArgs);
+      if (p && typeof p === 'object' && !Array.isArray(p)) {
+        parsedArgs = p as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+  } else if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+    parsedArgs = rawArgs as Record<string, unknown>;
+    argsJson = JSON.stringify(parsedArgs);
+  }
+
+  return {
+    id: typeof obj.id === 'string' ? obj.id : `tc_text_${crypto.randomUUID()}`,
+    name,
+    argumentsJson: argsJson,
+    parsedArguments: parsedArgs
+  };
+}
+
+/**
+ * Extracts structured tool calls when a model (e.g. Ollama qwen2.5-coder, qwen3, llama3, deepseek)
+ * emits tool calls inside message text (` ```json {"name": "propose_patch", ...} ``` ` or `<tool_call>...</tool_call>`)
+ * instead of native OpenAI `delta.tool_calls`.
+ */
+export function extractTextEmbeddedToolCalls(rawText: string): ToolCallRequest[] {
+  const cleaned = rawText.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  if (!cleaned) return [];
+
+  const found: ToolCallRequest[] = [];
+  const candidateJsonStrings: string[] = [];
+
+  // 1. <tool_call> ... </tool_call> blocks (Qwen / Hermes / Llama)
+  const xmlRegex = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = xmlRegex.exec(cleaned)) !== null) {
+    if (match[1]) candidateJsonStrings.push(match[1].trim());
+  }
+
+  // 2. ```json ... ``` or ```tool_call ... ``` or generic ``` ... ``` fenced JSON blocks
+  const fenceRegex = /```(?:json|tool_call|javascript|ts)?\s*\r?\n([\s\S]*?)```/gi;
+  while ((match = fenceRegex.exec(cleaned)) !== null) {
+    const body = (match[1] ?? '').trim();
+    if (body.startsWith('{') || body.startsWith('[')) {
+      candidateJsonStrings.push(body);
+    }
+  }
+
+  // 3. Raw JSON object if entire response is JSON
+  if (candidateJsonStrings.length === 0 && (cleaned.startsWith('{') || cleaned.startsWith('['))) {
+    candidateJsonStrings.push(cleaned);
+  }
+
+  for (const jsonStr of candidateJsonStrings) {
+    try {
+      const parsed = JSON.parse(jsonStr) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          const tc = tryNormalizeToolCallObject(item);
+          if (tc) found.push(tc);
+        }
+      } else {
+        const tc = tryNormalizeToolCallObject(parsed);
+        if (tc) {
+          found.push(tc);
+        } else if (parsed && typeof parsed === 'object' && Array.isArray((parsed as { edits?: unknown }).edits)) {
+          // Direct { "summary": "...", "edits": [...] } object without outer "name": "propose_patch"
+          found.push({
+            id: `tc_text_${crypto.randomUUID()}`,
+            name: 'propose_patch',
+            argumentsJson: JSON.stringify(parsed),
+            parsedArguments: parsed as Record<string, unknown>
+          });
+        }
+      }
+    } catch {
+      // ignore non-JSON or malformed block
+    }
+  }
+
+  return found;
 }
 
 /**
  * Parses reviewable patch proposals emitted by text-only models (or when a model replies with code blocks
- * instead of invoking native tools). Supports:
- *  1) ```hexwright-file path="src/foo.ts" ... ```
- *  2) <<<<<<< SEARCH ... ======= ... >>>>>>> REPLACE blocks (Aider / Cursor / Cline format)
- *  3) ### FILE: src/foo.ts (or **src/foo.ts** / `src/foo.ts`:) followed by a fenced code block
- *  4) Fenced code blocks with a file path in the fence info string (```ts src/foo.ts, ```tsx:src/App.tsx, ```js path="a.js")
- *  5) ```diff ... ``` unified diffs with --- a/... and +++ b/... headers
+ * or JSON patch objects instead of invoking native tools).
  */
 export function parseTextOnlyPatchProposals(text: string): ParsedTextPatchEdit[] {
   const results: ParsedTextPatchEdit[] = [];
+
+  // Pattern 0: Text-embedded JSON tool calls for propose_patch / edit_file / write_file
+  const embeddedTools = extractTextEmbeddedToolCalls(text);
+  for (const tc of embeddedTools) {
+    const args = tc.parsedArguments ?? {};
+    if (tc.name === 'propose_patch' && Array.isArray(args.edits)) {
+      for (const rawEdit of args.edits as Array<Record<string, unknown>>) {
+        const relPath = typeof rawEdit.path === 'string' ? rawEdit.path.trim() : '';
+        const content = typeof rawEdit.content === 'string' ? rawEdit.content : '';
+        if (relPath) {
+          results.push({ relativePath: relPath, mode: 'replace-file', content });
+        }
+      }
+    } else if (tc.name === 'write_file' && typeof args.path === 'string' && typeof args.content === 'string') {
+      results.push({ relativePath: args.path.trim(), mode: 'replace-file', content: args.content });
+    } else if (
+      tc.name === 'edit_file' &&
+      typeof args.path === 'string' &&
+      typeof args.old_string === 'string' &&
+      typeof args.new_string === 'string'
+    ) {
+      results.push({
+        relativePath: args.path.trim(),
+        mode: 'search-replace',
+        content: '',
+        searchReplaces: [{ search: args.old_string, replace: args.new_string }]
+      });
+    }
+  }
+  if (results.length > 0) return results;
 
   // Pattern 1: ```hexwright-file path="..."
   const taggedRegex = /```hexwright-file\s+path=["']([^"']+)["']\r?\n([\s\S]*?)```/g;
@@ -45,7 +198,7 @@ export function parseTextOnlyPatchProposals(text: string): ParsedTextPatchEdit[]
 
   // Pattern 2: SEARCH / REPLACE blocks (<<<<<<< SEARCH ... ======= ... >>>>>>> REPLACE)
   const srBlockRegex =
-    /(?:(?:###\s*FILE:\s*|\*\*|`)?([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,10})(?:\*\*|`|:)?\s*\r?\n)?```[^\r\n]*\r?\n<<<<<<<\s*SEARCH\r?\n([\s\S]*?)\r?\n=======\r?\n([\s\S]*?)\r?\n>>>>>>>\s*REPLACE\r?\n```/g;
+    /(?:(?:###\s*FILE:\s*|\*\*|`)?([A-Za-z0-9_. /-]+\.[A-Za-z0-9]{1,10})(?:\*\*|`|:)?\s*\r?\n)?```[^\r\n]*\r?\n<<<<<<<\s*SEARCH\r?\n([\s\S]*?)\r?\n=======\r?\n([\s\S]*?)\r?\n>>>>>>>\s*REPLACE\r?\n```/g;
   const srByFile = new Map<string, Array<{ search: string; replace: string }>>();
   while ((match = srBlockRegex.exec(text)) !== null) {
     const relPath = match[1]?.trim();
@@ -95,7 +248,7 @@ export function parseTextOnlyPatchProposals(text: string): ParsedTextPatchEdit[]
   while ((match = infoPathRegex.exec(text)) !== null) {
     const relPath = match[1]?.trim();
     const body = match[2] ?? '';
-    if (relPath && looksLikeWorkspaceFilePath(relPath)) {
+    if (relPath && looksLikeWorkspaceFilePath(relPath) && !relPath.includes(' ')) {
       results.push({ relativePath: relPath, mode: 'replace-file', content: body });
     }
   }
@@ -103,7 +256,7 @@ export function parseTextOnlyPatchProposals(text: string): ParsedTextPatchEdit[]
 
   // Pattern 6: Markdown bold/backtick filename immediately preceding a fenced code block (e.g. **`src/foo.ts`**:\n```ts)
   const labelBeforeFenceRegex =
-    /(?:^|\r?\n)(?:#{1,4}\s*)?(?:\*\*|`)?([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,10})(?:\*\*|`)?:?\s*\r?\n```[a-zA-Z0-9_+-]*\r?\n([\s\S]*?)```/g;
+    /(?:^|\r?\n)(?:#{1,4}\s*)?(?:\*\*|`)?([A-Za-z0-9_. /-]+\.[A-Za-z0-9]{1,10})(?:\*\*|`)?:?\s*\r?\n```[a-zA-Z0-9_+-]*\r?\n([\s\S]*?)```/g;
   while ((match = labelBeforeFenceRegex.exec(text)) !== null) {
     const relPath = match[1]?.trim();
     const body = match[2] ?? '';

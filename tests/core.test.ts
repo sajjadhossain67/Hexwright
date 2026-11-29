@@ -791,4 +791,125 @@ describe('Core Malvek agent loop, two-file regression, selective undo, conflicts
       editServer.close();
     }
   });
+
+  it('executes text-embedded JSON tool calls (Ollama qwen2.5-coder / qwen3 ```json {"name":"propose_patch",...}``` & <tool_call>) and ignores cache dirs while matching PRD filenames', async () => {
+    const { repoDir, dbPath } = createRegressionFixture();
+    // Add a PRD-extracted.txt and a noisy .pytest-local/pgdata/pg_hba.conf cache dir (exact kraken scenario!)
+    fs.writeFileSync(path.join(repoDir, 'PRD-extracted.txt'), 'PRD: discount must subtract percentage.\n', 'utf8');
+    fs.mkdirSync(path.join(repoDir, 'kraken pay backend', '.pytest-local', 'pgdata'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDir, 'kraken pay backend', '.pytest-local', 'pgdata', 'pg_hba.conf'),
+      'production bogus cache file\n',
+      'utf8'
+    );
+
+    const backend = new HexwrightBackend({ dbPath, forceSessionOnlyVault: true });
+    let capturedPromptContext = '';
+
+    const ollamaTextToolServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
+        messages?: Array<{ role: string; content: string }>;
+      };
+      const userMsgs = (body.messages ?? []).filter((m) => m.role === 'user');
+      capturedPromptContext = userMsgs[userMsgs.length - 1]?.content ?? '';
+      const hasToolMsg = (body.messages ?? []).some((m) => m.role === 'tool');
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (!hasToolMsg) {
+        // Exact format emitted by Ollama qwen2.5-coder:7b in user's real DB (toolCalls: true, but model outputs ```json {"name": "propose_patch", ...} ``` in text!)
+        const replyText = [
+          'To ensure the codebase is production-ready according to the PRD, here is the proposed patch:',
+          '',
+          '```json',
+          JSON.stringify(
+            {
+              name: 'propose_patch',
+              arguments: {
+                summary: 'Make code production-ready according to PRD',
+                edits: [
+                  {
+                    kind: 'modify',
+                    path: 'src/pricing.mjs',
+                    content: [
+                      '// UNCOMMITTED USER NOTE: do not delete this constant',
+                      'export const CURRENCY = "USD-KEEP-ME";',
+                      '',
+                      'export function applyDiscount(subtotal, discountPercent) {',
+                      '  return subtotal - subtotal * (discountPercent / 100);',
+                      '}',
+                      ''
+                    ].join('\n')
+                  }
+                ]
+              }
+            },
+            null,
+            2
+          ),
+          '```'
+        ].join('\n');
+
+        res.end(
+          JSON.stringify({
+            choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: replyText } }]
+          })
+        );
+        return;
+      }
+
+      res.end(
+        JSON.stringify({
+          choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'Updated files according to PRD.' } }]
+        })
+      );
+    });
+
+    await new Promise<void>((r) => ollamaTextToolServer.listen(0, '127.0.0.1', r));
+    const port = (ollamaTextToolServer.address() as { port: number }).port;
+
+    try {
+      const { workspace } = await backend.openWorkspace(repoDir);
+      backend.storage.updateWorkspaceSettings(workspace.id, {
+        approvalMode: 'workspace-automation',
+        autoApproveEdits: true
+      });
+      const profile = backend.saveProvider({
+        displayName: 'Ollama Local',
+        protocol: 'local-server',
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        modelId: 'qwen2.5-coder:7b',
+        headers: [],
+        capabilities: { streaming: false, toolCalls: true, modelListing: false, contextSize: 32768, usageReporting: true }
+      });
+
+      const res = await backend.startRun({
+        workspaceId: workspace.id,
+        mode: 'build',
+        prompt: 'edit the file and make it production ready according to prd',
+        providerProfileId: profile.id,
+        modelId: 'qwen2.5-coder:7b',
+        referencedFiles: [],
+        pinnedFiles: [],
+        excludedFiles: [],
+        openBuffers: [],
+        confirmedHostedSwitch: false
+      });
+
+      // 1. ContextAssembler included PRD-extracted.txt and Workspace File Tree, and IGNORED .pytest-local/pgdata!
+      expect(capturedPromptContext).toContain('PRD-extracted.txt');
+      expect(capturedPromptContext).toContain('Workspace File Tree');
+      expect(capturedPromptContext).not.toContain('pg_hba.conf');
+
+      // 2. Malvek extracted the ```json {"name": "propose_patch", ...} ``` block from text, executed it through the tool broker, and auto-applied it to disk!
+      expect(res.run.status).toBe('completed');
+      expect(res.proposals).toHaveLength(1);
+      expect(res.proposals[0]?.status).toBe('applied');
+      expect(fs.readFileSync(path.join(repoDir, 'src', 'pricing.mjs'), 'utf8')).toContain('subtotal - subtotal');
+    } finally {
+      await backend.shutdown();
+      ollamaTextToolServer.close();
+    }
+  });
 });

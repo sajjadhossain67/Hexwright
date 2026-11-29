@@ -5,7 +5,25 @@ import path from 'node:path';
 import ignoreFactory from 'ignore';
 import { FileNode, HexwrightError, ProjectSearchMatch } from '@hexwright/contracts';
 
-const DEFAULT_IGNORED_DIRS = new Set(['.git', 'node_modules', '.next', '.vite', 'release']);
+const DEFAULT_IGNORED_DIRS = new Set([
+  '.git',
+  'node_modules',
+  '.next',
+  '.vite',
+  'release',
+  '.pytest_cache',
+  '.pytest-local',
+  '__pycache__',
+  'pgdata',
+  '.venv',
+  'venv',
+  '.mypy_cache',
+  '.ruff_cache',
+  '.aider.tags.cache.v4',
+  '.turbo',
+  'coverage',
+  'htmlcov'
+]);
 const MAX_SEARCH_FILE_BYTES = 1024 * 1024; // 1MB
 
 export function sha256(content: string): string {
@@ -101,7 +119,29 @@ export function resolveWorkspacePath(workspaceRoot: string, targetRelativePath: 
 
 export function buildIgnoreMatcher(workspaceRoot: string, extraExclusions: string[] = []): (relPath: string) => boolean {
   const ig = ignoreFactory();
-  ig.add(['.git/', 'node_modules/']);
+  ig.add([
+    '.git/',
+    'node_modules/',
+    '.next/',
+    '.vite/',
+    'release/',
+    '.pytest_cache/',
+    '**/.pytest_cache/**',
+    '.pytest-local/',
+    '**/.pytest-local/**',
+    '__pycache__/',
+    '**/__pycache__/**',
+    '**/pgdata/**',
+    '.venv/',
+    '**/.venv/**',
+    'venv/',
+    '**/venv/**',
+    '.mypy_cache/',
+    '.ruff_cache/',
+    '.aider.tags.cache.v4/',
+    '.aider.chat.history.md',
+    '.aider.input.history'
+  ]);
   const gitignorePath = path.join(workspaceRoot, '.gitignore');
   if (fsSync.existsSync(gitignorePath)) {
     try {
