@@ -8,6 +8,7 @@ import { OpenAICompatibleAdapter } from './openaiAdapter.js';
 export interface ParsedTextPatchEdit {
   relativePath: string;
   mode: 'replace-file' | 'unified-diff' | 'search-replace';
+  kind?: 'modify' | 'create' | 'delete';
   content: string;
   searchReplaces?: Array<{ search: string; replace: string }>;
 }
@@ -23,12 +24,30 @@ const KNOWN_MALVEK_TOOLS = new Set([
   'run_task'
 ]);
 
+const TOOL_NAME_ALIASES: Record<string, string> = {
+  read: 'read_file',
+  file_read: 'read_file',
+  list_dir: 'list_files',
+  list_directory: 'list_files',
+  grep: 'search_files',
+  search: 'search_files',
+  file_search: 'search_files',
+  replace_file: 'write_file',
+  create_file: 'write_file',
+  remove_file: 'delete_file',
+  run_command: 'run_task',
+  execute_command: 'run_task',
+  exec_command: 'run_task',
+  shell: 'run_task',
+  terminal: 'run_task'
+};
+
 function looksLikeWorkspaceFilePath(candidate: string): boolean {
-  const clean = candidate.trim().replace(/^['"`]|['"`]$/g, '');
+  const clean = candidate.trim().replace(/^['"`]|['"`]$/g, '').replace(/\\/g, '/');
   if (!clean || clean.length > 220 || clean.startsWith('http://') || clean.startsWith('https://')) {
     return false;
   }
-  return /^(?:[A-Za-z0-9_. -]+\/)*[A-Za-z0-9_. -]+\.[A-Za-z0-9]{1,10}$/.test(clean);
+  return /^(?:[A-Za-z0-9_. @()+-]+\/)*(?:[A-Za-z0-9_. @()+-]+\.[A-Za-z0-9]{1,16}|Dockerfile|Makefile|Procfile|Jenkinsfile|CMakeLists\.txt)$/i.test(clean);
 }
 
 function tryNormalizeToolCallObject(raw: unknown): ToolCallRequest | null {
@@ -45,7 +64,8 @@ function tryNormalizeToolCallObject(raw: unknown): ToolCallRequest | null {
         : typeof fnObj?.name === 'string'
           ? fnObj.name
           : '';
-  const name = rawName.trim();
+  const requestedName = rawName.trim().toLowerCase();
+  const name = TOOL_NAME_ALIASES[requestedName] ?? requestedName;
   if (!KNOWN_MALVEK_TOOLS.has(name)) return null;
 
   const rawArgs =
@@ -76,6 +96,18 @@ function tryNormalizeToolCallObject(raw: unknown): ToolCallRequest | null {
     argsJson = JSON.stringify(parsedArgs);
   }
 
+  if (name === 'run_task' && parsedArgs.command === undefined) {
+    const command = parsedArgs.cmd ?? parsedArgs.command_line ?? parsedArgs.script;
+    if (typeof command === 'string') parsedArgs.command = command;
+  }
+  if (name === 'search_files' && parsedArgs.query === undefined && typeof parsedArgs.pattern === 'string') {
+    parsedArgs.query = parsedArgs.pattern;
+  }
+  if (name === 'list_files' && parsedArgs.directory === undefined && typeof parsedArgs.path === 'string') {
+    parsedArgs.directory = parsedArgs.path;
+  }
+  argsJson = JSON.stringify(parsedArgs);
+
   return {
     id: typeof obj.id === 'string' ? obj.id : `tc_text_${crypto.randomUUID()}`,
     name,
@@ -104,7 +136,7 @@ export function extractTextEmbeddedToolCalls(rawText: string): ToolCallRequest[]
   }
 
   // 2. ```json ... ``` or ```tool_call ... ``` or generic ``` ... ``` fenced JSON blocks
-  const fenceRegex = /```(?:json|tool_call|javascript|ts)?\s*\r?\n([\s\S]*?)```/gi;
+  const fenceRegex = /```(?:json|tool_call|javascript|ts)?\s*([\s\S]*?)```/gi;
   while ((match = fenceRegex.exec(cleaned)) !== null) {
     const body = (match[1] ?? '').trim();
     if (body.startsWith('{') || body.startsWith('[')) {
@@ -112,7 +144,14 @@ export function extractTextEmbeddedToolCalls(rawText: string): ToolCallRequest[]
     }
   }
 
-  // 3. Raw JSON object if entire response is JSON
+
+  // 3. Hermes-style <function=tool_name>{...}</function> blocks.
+  const functionRegex = /<function=([A-Za-z0-9_-]+)>\s*([\s\S]*?)\s*<\/function>/gi;
+  while ((match = functionRegex.exec(cleaned)) !== null) {
+    candidateJsonStrings.push(JSON.stringify({ name: match[1], arguments: match[2] }));
+  }
+
+  // 4. Raw JSON object if entire response is JSON
   if (candidateJsonStrings.length === 0 && (cleaned.startsWith('{') || cleaned.startsWith('['))) {
     candidateJsonStrings.push(cleaned);
   }
@@ -151,7 +190,7 @@ export function extractTextEmbeddedToolCalls(rawText: string): ToolCallRequest[]
  * Parses reviewable patch proposals emitted by text-only models (or when a model replies with code blocks
  * or JSON patch objects instead of invoking native tools).
  */
-export function parseTextOnlyPatchProposals(text: string): ParsedTextPatchEdit[] {
+export function parseTextOnlyPatchProposals(text: string, fallbackPaths: string[] = []): ParsedTextPatchEdit[] {
   const results: ParsedTextPatchEdit[] = [];
 
   // Pattern 0: Text-embedded JSON tool calls for propose_patch / edit_file / write_file
@@ -163,7 +202,9 @@ export function parseTextOnlyPatchProposals(text: string): ParsedTextPatchEdit[]
         const relPath = typeof rawEdit.path === 'string' ? rawEdit.path.trim() : '';
         const content = typeof rawEdit.content === 'string' ? rawEdit.content : '';
         if (relPath) {
-          results.push({ relativePath: relPath, mode: 'replace-file', content });
+          const rawKind = rawEdit.kind;
+          const kind = rawKind === 'delete' || rawKind === 'create' || rawKind === 'modify' ? rawKind : undefined;
+          results.push({ relativePath: relPath, mode: 'replace-file', content, kind });
         }
       }
     } else if (tc.name === 'write_file' && typeof args.path === 'string' && typeof args.content === 'string') {
@@ -180,6 +221,8 @@ export function parseTextOnlyPatchProposals(text: string): ParsedTextPatchEdit[]
         content: '',
         searchReplaces: [{ search: args.old_string, replace: args.new_string }]
       });
+    } else if (tc.name === 'delete_file' && typeof args.path === 'string') {
+      results.push({ relativePath: args.path.trim(), mode: 'replace-file', content: '', kind: 'delete' });
     }
   }
   if (results.length > 0) return results;
@@ -262,6 +305,20 @@ export function parseTextOnlyPatchProposals(text: string): ParsedTextPatchEdit[]
     const body = match[2] ?? '';
     if (relPath && looksLikeWorkspaceFilePath(relPath)) {
       results.push({ relativePath: relPath, mode: 'replace-file', content: body });
+    }
+  }
+
+  if (results.length > 0) return results;
+
+  // Pattern 7: Some small instruct models return only one ordinary fenced code block even
+  // when asked for a tagged block. It is safe to infer the destination only when the caller
+  // supplied exactly one unambiguous workspace target and the response has exactly one
+  // non-diff/non-JSON code block.
+  const uniqueFallbacks = [...new Set(fallbackPaths.map((p) => p.trim()).filter(looksLikeWorkspaceFilePath))];
+  if (uniqueFallbacks.length === 1) {
+    const genericBlocks = [...text.matchAll(/```(?!diff\b|json\b|tool_call\b|hexwright-file\b)[a-zA-Z0-9_+-]*\r?\n([\s\S]*?)```/gi)];
+    if (genericBlocks.length === 1) {
+      results.push({ relativePath: uniqueFallbacks[0]!, mode: 'replace-file', content: genericBlocks[0]![1] ?? '' });
     }
   }
 

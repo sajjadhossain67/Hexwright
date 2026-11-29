@@ -51,6 +51,32 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
     return headers;
   }
 
+  private normalizeMessageText(content: unknown): string {
+    if (typeof content === 'string') return content;
+    if (!Array.isArray(content)) return '';
+    return content
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (!part || typeof part !== 'object') return '';
+        const record = part as Record<string, unknown>;
+        return typeof record.text === 'string'
+          ? record.text
+          : typeof record.content === 'string'
+            ? record.content
+            : '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  private normalizeToolArguments(raw: unknown, toolName: string): { json: string; parsed: Record<string, unknown> } {
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      return { json: JSON.stringify(raw), parsed: raw as Record<string, unknown> };
+    }
+    const json = typeof raw === 'string' ? raw : '{}';
+    return { json, parsed: validateToolArguments(json, toolName) };
+  }
+
   async listModels(ctx: ProviderRequestContext): Promise<ModelListResult> {
     if (!ctx.profile.capabilities.modelListing) {
       return { supported: false, models: [], warning: 'Model listing disabled in profile capabilities.' };
@@ -191,8 +217,10 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
         choices?: Array<{
           finish_reason?: string;
           message?: {
-            content?: string | null;
-            tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }>;
+            content?: unknown;
+            reasoning_content?: string | null;
+            tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: unknown } }>;
+            function_call?: { name?: string; arguments?: unknown };
           };
         }>;
         usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
@@ -201,20 +229,24 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       if (!choice) {
         throw new HexwrightError('PROVIDER_PROTOCOL_ERROR', 'Response contained no choices.');
       }
-      if (choice.message?.content) {
-        yield { type: 'text_delta', delta: choice.message.content };
+      const responseText = this.normalizeMessageText(choice.message?.content);
+      if (responseText) {
+        yield { type: 'text_delta', delta: responseText };
       }
-      for (const tc of choice.message?.tool_calls ?? []) {
+      const responseToolCalls = [...(choice.message?.tool_calls ?? [])];
+      if (choice.message?.function_call) {
+        responseToolCalls.push({ id: `legacy_fc_${crypto.randomUUID()}`, function: choice.message.function_call });
+      }
+      for (const tc of responseToolCalls) {
         const name = tc.function?.name ?? '';
-        const argsJson = tc.function?.arguments ?? '{}';
-        const parsed = validateToolArguments(argsJson, name);
+        const normalizedArgs = this.normalizeToolArguments(tc.function?.arguments, name);
         yield {
           type: 'tool_call',
           toolCall: {
             id: tc.id ?? `tc_${crypto.randomUUID()}`,
             name,
-            argumentsJson: argsJson,
-            parsedArguments: parsed
+            argumentsJson: normalizedArgs.json,
+            parsedArguments: normalizedArgs.parsed
           }
         };
       }
@@ -243,7 +275,9 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
           choices?: Array<{
             finish_reason?: string | null;
             delta?: {
-              content?: string | null;
+              content?: unknown;
+              reasoning_content?: string | null;
+              function_call?: { name?: string; arguments?: string };
               tool_calls?: Array<{
                 index?: number;
                 id?: string;
@@ -270,8 +304,9 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
           finishReason = choice.finish_reason;
         }
         const delta = choice.delta;
-        if (delta?.content) {
-          yield { type: 'text_delta', delta: delta.content };
+        const deltaText = this.normalizeMessageText(delta?.content);
+        if (deltaText) {
+          yield { type: 'text_delta', delta: deltaText };
         }
         if (delta?.tool_calls) {
           for (const tcDelta of delta.tool_calls) {
@@ -294,6 +329,17 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
               argumentsDelta: tcDelta.function?.arguments ?? ''
             };
           }
+        }
+        if (delta?.function_call) {
+          const idx = -1;
+          const existing = partialTools.get(idx) ?? {
+            id: `legacy_fc_${crypto.randomUUID()}`,
+            name: '',
+            args: ''
+          };
+          if (delta.function_call.name) existing.name += delta.function_call.name;
+          if (delta.function_call.arguments) existing.args += delta.function_call.arguments;
+          partialTools.set(idx, existing);
         }
       }
     } catch (err) {

@@ -464,7 +464,7 @@ describe('Core Malvek agent loop, two-file regression, selective undo, conflicts
     }
   });
 
-  it('enforces read-only denial, deduplicates duplicate tool calls, supports text-only patch proposals, and cancels streaming runs', async () => {
+  it('enforces read-only denial, refreshes repeated reads, supports text-only patch proposals, and cancels streaming runs', async () => {
     const { repoDir, dbPath } = createRegressionFixture();
     const backend = new HexwrightBackend({ dbPath, forceSessionOnlyVault: true });
 
@@ -498,7 +498,7 @@ describe('Core Malvek agent loop, two-file regression, selective undo, conflicts
       const deniedCalls = backend.storage.listToolCallsForRun(deniedRes.run.id);
       expect(deniedCalls.some((c) => c.toolName === 'propose_patch' && c.status === 'denied')).toBe(true);
 
-      // 2. Duplicate tool calls deduplicated
+      // 2. Repeated reads execute again so post-edit inspection can never return a stale cached file.
       scenario = 'duplicate-tool';
       const dupRes = await backend.startRun({
         workspaceId: workspace.id,
@@ -513,7 +513,7 @@ describe('Core Malvek agent loop, two-file regression, selective undo, conflicts
         confirmedHostedSwitch: false
       });
       const dupLogs = backend.storage.listToolCallsForRun(dupRes.run.id);
-      expect(dupLogs.some((c) => c.status === 'deduplicated')).toBe(true);
+      expect(dupLogs.filter((c) => c.toolName === 'read_file' && c.status === 'executed')).toHaveLength(2);
 
       // 3. Text-only model creates reviewable patch proposal
       const textOnlyProfile = backend.saveProvider({
@@ -629,8 +629,31 @@ describe('Core Malvek agent loop, two-file regression, selective undo, conflicts
         messages?: Array<{ role: string; content: string }>;
       };
       const lastUser = [...(body.messages ?? [])].reverse().find((m) => m.role === 'user')?.content ?? '';
+      const allUserText = (body.messages ?? []).filter((m) => m.role === 'user').map((m) => m.content).join('\n');
       const hasTool = (body.messages ?? []).some((m) => m.role === 'tool');
       res.writeHead(200, { 'Content-Type': 'application/json' });
+
+      if (allUserText.includes('TEXT_EMULATED_READ')) {
+        const hasEmulatedResult = (body.messages ?? []).some(
+          (m) => m.role === 'user' && m.content.startsWith('[Tool read_file result]')
+        );
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: {
+                  role: 'assistant',
+                  content: hasEmulatedResult
+                    ? 'Read the current file successfully.'
+                    : '<tool_call>{"name":"read_file","arguments":{"path":"src/pricing.mjs"}}</tool_call>'
+                }
+              }
+            ]
+          })
+        );
+        return;
+      }
 
       if (lastUser.includes('DIRECT_COMMAND') && !hasTool) {
         res.end(
@@ -803,6 +826,30 @@ describe('Core Malvek agent loop, two-file regression, selective undo, conflicts
       expect(directCommandRes.tasks).toHaveLength(1);
       expect(directCommandRes.tasks[0]?.stdout).toBe('direct-command-ok');
       expect(directCommandRes.tasks[0]?.exitCode).toBe(0);
+
+      const emulatedProfile = backend.saveProvider({
+        displayName: 'Text Emulated Tools',
+        protocol: 'local-server',
+        baseUrl: `http://127.0.0.1:${editPort}/v1`,
+        modelId: 'small-instruct',
+        headers: [],
+        capabilities: { streaming: false, toolCalls: false, modelListing: false, contextSize: 8192, usageReporting: false }
+      });
+      const emulatedRes = await backend.startRun({
+        workspaceId: workspace.id,
+        mode: 'build',
+        prompt: 'TEXT_EMULATED_READ inspect the current pricing implementation',
+        providerProfileId: emulatedProfile.id,
+        modelId: 'small-instruct',
+        referencedFiles: [],
+        pinnedFiles: [],
+        excludedFiles: [],
+        openBuffers: [],
+        confirmedHostedSwitch: false
+      });
+      const emulatedLogs = backend.storage.listToolCallsForRun(emulatedRes.run.id);
+      expect(emulatedRes.run.status).toBe('completed');
+      expect(emulatedLogs.some((entry) => entry.toolName === 'read_file' && entry.status === 'executed')).toBe(true);
 
       // Selective undo on delete_file restores the deleted file from WAL checkpoint!
       const delProposal = res.proposals[2]!;

@@ -90,7 +90,13 @@ export function classifyHttpError(status: number, bodyText: string, providerLabe
 export function validateToolArguments(rawJson: string, toolName: string): Record<string, unknown> {
   let parsed: unknown;
   try {
-    parsed = rawJson.trim().length === 0 ? {} : JSON.parse(rawJson);
+    let normalized = rawJson.trim();
+    const fenced = /^```(?:json)?\s*\r?\n([\s\S]*?)```$/i.exec(normalized);
+    if (fenced) normalized = fenced[1]?.trim() ?? '';
+    // A number of otherwise OpenAI-compatible local servers leave a trailing comma
+    // before a closing object/array. Repair only that unambiguous JSON defect.
+    normalized = normalized.replace(/,\s*([}\]])/g, '$1');
+    parsed = normalized.length === 0 ? {} : JSON.parse(normalized);
   } catch (err) {
     throw new HexwrightError(
       'PROVIDER_PROTOCOL_ERROR',

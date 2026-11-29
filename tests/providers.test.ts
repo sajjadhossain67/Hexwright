@@ -393,6 +393,52 @@ describe('Provider adapters conformance', () => {
     expect(infoEdits).toHaveLength(1);
     expect(infoEdits[0]?.relativePath).toBe('src/util.ts');
     expect(infoEdits[0]?.content).toContain('export const ok = true;');
+
+    // A single untagged code block can target one explicitly referenced file.
+    const inferred = parseTextOnlyPatchProposals('```ts\nexport const inferred = true;\n```', ['src/only-target.ts']);
+    expect(inferred).toEqual([
+      expect.objectContaining({ relativePath: 'src/only-target.ts', content: expect.stringContaining('inferred') })
+    ]);
+    expect(parseTextOnlyPatchProposals('```ts\nconst ambiguous = true;\n```', ['src/a.ts', 'src/b.ts'])).toEqual([]);
+
+    const deleted = parseTextOnlyPatchProposals(
+      '<tool_call>{"name":"delete_file","arguments":{"path":"src/obsolete.ts"}}</tool_call>'
+    );
+    expect(deleted).toEqual([
+      expect.objectContaining({ relativePath: 'src/obsolete.ts', kind: 'delete', content: '' })
+    ]);
+
+    const extensionless = parseTextOnlyPatchProposals('```dockerfile Dockerfile\nFROM node:22\n```');
+    expect(extensionless[0]?.relativePath).toBe('Dockerfile');
+  });
+
+  it('normalizes legacy OpenAI function calls, object arguments, and array text content', async () => {
+    const profile = makeProfile({
+      capabilities: { text: true, streaming: false, toolCalls: true, imageInput: false, modelListing: false, contextSize: 8192, usageReporting: false }
+    });
+    const fakeFetch: typeof fetch = async () => new Response(
+      JSON.stringify({
+        choices: [{
+          finish_reason: 'function_call',
+          message: {
+            content: [{ type: 'text', text: 'Inspecting the file.' }],
+            function_call: { name: 'read_file', arguments: { path: 'src/app.ts' } }
+          }
+        }]
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+    const events = [];
+    for await (const event of new ProviderRegistry().get('openai-compatible').chat(
+      { messages: [{ role: 'user', content: 'Inspect' }] },
+      { profile, modelId: profile.modelId, apiKey: null, headers: {}, fetchImpl: fakeFetch }
+    )) events.push(event);
+
+    expect(events).toContainEqual({ type: 'text_delta', delta: 'Inspecting the file.' });
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'tool_call',
+      toolCall: expect.objectContaining({ name: 'read_file', parsedArguments: { path: 'src/app.ts' } })
+    }));
   });
 
   it('enforces multimodal imageInput capability matrix on OpenAI and Anthropic adapters with safe text-only fallback', async () => {

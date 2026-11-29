@@ -128,8 +128,8 @@ const MALVEK_TOOLS: ToolDefinition[] = [
       type: 'object',
       properties: {
         task_name: { type: 'string', description: 'Name of a configured workspace task' },
-        command: { type: 'string', description: 'Executable name if no named task matches (for example npm, npx, git, or pwsh)' },
-        args: { type: 'array', items: { type: 'string' }, description: 'Argument array; do not combine arguments into a shell string' },
+        command: { type: 'string', description: 'Executable name, or a complete shell command when args is omitted (for example npm test, git status, or pnpm lint)' },
+        args: { type: 'array', items: { type: 'string' }, description: 'Optional argument array for direct executable invocation' },
         cwd: { type: 'string', description: 'Optional workspace-relative working directory' },
         allow_network: { type: 'boolean', description: 'Allow network access for this command (Workspace Automation only)' },
         timeout_ms: { type: 'integer', description: 'Optional timeout in milliseconds (1000-1800000)' }
@@ -176,8 +176,11 @@ Mode: PLAN (read-only planning).
 
   if (!supportsTools) {
     return `${base}
-Mode: BUILD (text-only patch proposal mode — native tool calling is unavailable for this model).
-- Propose reviewable file edits by outputting one or more fenced blocks in this exact format:
+Mode: BUILD (text-emulated tools — native tool calling is unavailable for this model).
+- You can still inspect and operate on the workspace. Emit exactly one tool request as JSON inside a <tool_call> block, then stop and wait for its result. Example: <tool_call>{"name":"read_file","arguments":{"path":"src/app.ts"}}</tool_call>.
+- Available tools are read_file, list_files, search_files, edit_file, write_file, delete_file, propose_patch, and run_task. Use the same argument names described by their natural meanings.
+- Prefer text-emulated tools for multi-step work so you can inspect, edit, run checks, diagnose failures, and iterate.
+- When the requested work is simple enough to answer with a patch immediately, output one or more fenced blocks in this exact format:
 \`\`\`hexwright-file path="relative/path/to/file.ts"
 <complete updated raw source code WITHOUT line numbers>
 \`\`\`
@@ -379,6 +382,7 @@ export class MalvekAgent {
     const tasks: TaskExecutionResult[] = [];
     let accumulatedUsage: TokenUsage | null = null;
     const dedupCache = new Map<string, string>();
+    let patchFormatRecoveryAttempts = 0;
 
     try {
       for (let turn = 0; turn < MAX_AGENT_TURNS; turn++) {
@@ -393,7 +397,8 @@ export class MalvekAgent {
         for await (const ev of adapter.chat(
           {
             messages: conversation,
-            tools: supportsTools ? availableTools : undefined
+            tools: supportsTools ? availableTools : undefined,
+            maxTokens: Math.min(32_768, Math.max(4_096, Math.floor(profile.capabilities.contextSize * 0.3)))
           },
           {
             profile,
@@ -418,10 +423,11 @@ export class MalvekAgent {
           }
         }
 
-        if (turnToolCalls.length === 0 && supportsTools && turnText.trim().length > 0) {
+        if (turnToolCalls.length === 0 && request.mode !== 'ask' && turnText.trim().length > 0) {
           // Many local servers (Ollama qwen2.5-coder, qwen3, llama3, deepseek) emit tool calls as
           // ```json {"name": "...", "arguments": {...}} ``` or <tool_call>...</tool_call> inside text content.
-          const extracted = extractTextEmbeddedToolCalls(turnText);
+          const allowedToolNames = new Set(availableTools.map((tool) => tool.name));
+          const extracted = extractTextEmbeddedToolCalls(turnText).filter((tool) => allowedToolNames.has(tool.name));
           if (extracted.length > 0) {
             turnToolCalls.push(...extracted);
           }
@@ -430,14 +436,20 @@ export class MalvekAgent {
         if (turnToolCalls.length === 0) {
           // If Build mode & text-only model (or model emitted a code/diff/SEARCH-REPLACE patch block), parse reviewable patches!
           if (request.mode === 'build' && turnText.trim().length > 0 && workspace.approvalMode !== 'read-only') {
-            const parsedEdits = parseTextOnlyPatchProposals(turnText);
+            const fallbackPaths = [
+              request.selection?.relativePath,
+              ...request.referencedFiles,
+              ...request.pinnedFiles,
+              ...(request.openBuffers.length === 1 ? [request.openBuffers[0]!.relativePath] : [])
+            ].filter((value): value is string => Boolean(value));
+            const parsedEdits = parseTextOnlyPatchProposals(turnText, fallbackPaths);
             if (parsedEdits.length > 0) {
               const editInputs: ProposedEditInput[] = parsedEdits.map((e) =>
                 e.mode === 'unified-diff'
-                  ? { relativePath: e.relativePath, unifiedDiff: e.content }
+                  ? { relativePath: e.relativePath, kind: e.kind, unifiedDiff: e.content }
                   : e.mode === 'search-replace' && e.searchReplaces
-                    ? { relativePath: e.relativePath, searchReplaces: e.searchReplaces }
-                    : { relativePath: e.relativePath, content: e.content }
+                    ? { relativePath: e.relativePath, kind: e.kind, searchReplaces: e.searchReplaces }
+                    : { relativePath: e.relativePath, kind: e.kind, content: e.content }
               );
               const proposal = await this.patchEngine.createProposal({
                 runId: run.id,
@@ -475,6 +487,17 @@ export class MalvekAgent {
                 finishedAt: new Date().toISOString()
               });
               break;
+            }
+
+            const looksLikeUnappliedCode = /```[\s\S]*```|<tool_call>|<<<<<<<\s*SEARCH|^\s*(?:diff --git|---\s+a\/)/m.test(turnText);
+            if (looksLikeUnappliedCode && patchFormatRecoveryAttempts < 2) {
+              patchFormatRecoveryAttempts++;
+              conversation.push({ role: 'assistant', content: turnText });
+              conversation.push({
+                role: 'user',
+                content: 'Your previous response contained code but Hexwright could not identify a valid workspace edit. Re-emit the change using exactly one <tool_call> JSON request, a ```hexwright-file path="relative/path" block containing the complete file, or a standard ```diff block with --- a/path and +++ b/path headers. Do not explain the format.'
+              });
+              continue;
             }
           }
 
@@ -522,7 +545,8 @@ export class MalvekAgent {
             createdAt: new Date().toISOString()
           };
 
-          if (dedupCache.has(dedupKey)) {
+          const isIdempotentMutation = ['edit_file', 'write_file', 'delete_file', 'propose_patch'].includes(tc.name);
+          if (isIdempotentMutation && dedupCache.has(dedupKey)) {
             logEntry.status = 'deduplicated';
             logEntry.resultSummary = 'Duplicate tool call deduplicated; returned cached result.';
             this.storage.saveToolCall(logEntry);
@@ -558,7 +582,7 @@ export class MalvekAgent {
             }
           });
 
-          dedupCache.set(dedupKey, toolResult);
+          if (isIdempotentMutation) dedupCache.set(dedupKey, toolResult);
           if (isTextEmbeddedBatch) {
             conversation.push({
               role: 'user',
@@ -865,8 +889,16 @@ export class MalvekAgent {
         }
 
         const taskName = matchedTask?.name ?? directCommand;
-        const command = matchedTask?.command ?? directCommand;
-        const commandArgs = matchedTask?.args ?? (Array.isArray(args.args) ? args.args.map(String) : []);
+        const requestedArgs = Array.isArray(args.args) ? args.args.map(String) : [];
+        const useShellCommand = !matchedTask && requestedArgs.length === 0 && /\s|[|&;<>]/.test(directCommand);
+        const command = matchedTask?.command ?? (useShellCommand
+          ? process.platform === 'win32' ? 'powershell.exe' : '/bin/sh'
+          : directCommand);
+        const commandArgs = matchedTask?.args ?? (useShellCommand
+          ? process.platform === 'win32'
+            ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', directCommand]
+            : ['-lc', directCommand]
+          : requestedArgs);
         const cwdRelative = matchedTask?.cwd ?? String(args.cwd ?? '.');
         const allowNetwork = matchedTask?.allowNetwork ?? Boolean(args.allow_network);
         const requestedTimeout = Number(args.timeout_ms ?? 120_000);
