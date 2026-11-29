@@ -201,7 +201,7 @@ export class HexwrightStorage {
       modelId: prefs.defaultModelId,
       instructions: prefs.defaultInstructions,
       approvalMode: prefs.defaultApprovalMode,
-      autoApproveEdits: false,
+      autoApproveEdits: prefs.defaultApprovalMode === 'workspace-automation',
       allowedTasks: [],
       excludedPaths: [],
       localOnly: false,

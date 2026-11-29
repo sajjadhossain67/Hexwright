@@ -969,7 +969,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             isLocal: true,
                             capabilities: {
                               streaming: true,
-                              toolCalls: false,
+                              toolCalls: true,
                               modelListing: false,
                               contextSize: 8192,
                               usageReporting: true
@@ -1098,16 +1098,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <select
                           className="hw-select"
                           value={workspace.approvalMode}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const approvalMode = e.target.value as WorkspaceSettings['approvalMode'];
                             void onUpdateWorkspace({
-                              approvalMode: e.target.value as WorkspaceSettings['approvalMode']
-                            })
-                          }
+                              approvalMode,
+                              autoApproveEdits: approvalMode === 'workspace-automation'
+                            });
+                          }}
                           data-testid="select-workspace-approval"
                         >
                           <option value="read-only">Read-Only (no writes or tasks)</option>
-                          <option value="review-before-apply">Review Before Apply (default)</option>
-                          <option value="workspace-automation">Workspace Automation (permitted edits & tasks)</option>
+                          <option value="review-before-apply">Review Before Apply</option>
+                          <option value="workspace-automation">Workspace Automation (default, direct edits & tasks)</option>
                         </select>
                       </label>
                       <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: 6 }}>

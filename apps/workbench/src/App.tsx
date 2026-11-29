@@ -107,6 +107,8 @@ export const App: React.FC = () => {
   const [proposals, setProposals] = useState<PatchProposal[]>([]);
   const [activeRun, setActiveRun] = useState<RunRecord | null>(null);
   const [streamingText, setStreamingText] = useState('');
+  const pendingStreamTextRef = useRef('');
+  const streamFrameRef = useRef<number | null>(null);
   const [prompt, setPrompt] = useState('');
   const [pinnedFiles, setPinnedFiles] = useState<string[]>([]);
   const [excludedFiles, setExcludedFiles] = useState<string[]>([]);
@@ -250,11 +252,19 @@ export const App: React.FC = () => {
 
   // Subscribe to real-time backend IPC event stream
   useEffect(() => {
-    return ipc.onEvent((event: WorkbenchEvent) => {
+    const unsubscribe = ipc.onEvent((event: WorkbenchEvent) => {
       if (event.type === 'terminal_data') {
         terminalEventStreamRef.current?.(event.terminalId, event.data);
       } else if (event.type === 'run_delta') {
-        setStreamingText((prev) => prev + event.delta);
+        pendingStreamTextRef.current += event.delta;
+        if (streamFrameRef.current === null) {
+          streamFrameRef.current = window.requestAnimationFrame(() => {
+            const chunk = pendingStreamTextRef.current;
+            pendingStreamTextRef.current = '';
+            streamFrameRef.current = null;
+            if (chunk) setStreamingText((prev) => prev + chunk);
+          });
+        }
       } else if (event.type === 'run_state') {
         setActiveRun(event.run);
         setRuns((prev) => [event.run, ...prev.filter((r) => r.id !== event.run.id)]);
@@ -353,6 +363,12 @@ export const App: React.FC = () => {
         void ipc.listTree(ws.id).then(setTree).catch(() => {});
       }
     });
+    return () => {
+      unsubscribe();
+      if (streamFrameRef.current !== null) window.cancelAnimationFrame(streamFrameRef.current);
+      streamFrameRef.current = null;
+      pendingStreamTextRef.current = '';
+    };
   }, []);
 
   // Refresh outgoing Context Preview whenever workspace/provider/buffers/selection/prompt change
@@ -663,6 +679,7 @@ export const App: React.FC = () => {
         setPrompt('');
         setAttachedImages([]);
       }
+      pendingStreamTextRef.current = '';
       setStreamingText('');
       try {
         const res = await ipc.startRun({
@@ -719,6 +736,7 @@ export const App: React.FC = () => {
         showToast(err instanceof Error ? err.message : String(err));
       } finally {
         setActiveRun(null);
+        pendingStreamTextRef.current = '';
         setStreamingText('');
       }
     },

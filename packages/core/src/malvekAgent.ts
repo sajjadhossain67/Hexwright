@@ -20,7 +20,9 @@ import { HexwrightStorage } from '@hexwright/storage';
 import { ContextAssembler } from './contextAssembler.js';
 import { PatchEngine, ProposedEditInput } from './patchEngine.js';
 
-const MAX_AGENT_TURNS = 16;
+// Long-running coding tasks routinely need several inspect/edit/verify cycles. Keep a
+// finite ceiling for broken models, but do not cut healthy local agents off mid-task.
+const MAX_AGENT_TURNS = 48;
 
 const MALVEK_TOOLS: ToolDefinition[] = [
   {
@@ -121,13 +123,16 @@ const MALVEK_TOOLS: ToolDefinition[] = [
   },
   {
     name: 'run_task',
-    description: 'Execute a configured build or test task in the workspace isolated runner.',
+    description: 'Run a configured task, or execute a command directly in the workspace when Workspace Automation is enabled. Use this to build, test, lint, format, inspect git, and verify edits.',
     parameters: {
       type: 'object',
       properties: {
         task_name: { type: 'string', description: 'Name of a configured workspace task' },
-        command: { type: 'string', description: 'Executable command if no named task matches' },
-        args: { type: 'array', items: { type: 'string' } }
+        command: { type: 'string', description: 'Executable name if no named task matches (for example npm, npx, git, or pwsh)' },
+        args: { type: 'array', items: { type: 'string' }, description: 'Argument array; do not combine arguments into a shell string' },
+        cwd: { type: 'string', description: 'Optional workspace-relative working directory' },
+        allow_network: { type: 'boolean', description: 'Allow network access for this command (Workspace Automation only)' },
+        timeout_ms: { type: 'integer', description: 'Optional timeout in milliseconds (1000-1800000)' }
       }
     }
   }
@@ -183,11 +188,12 @@ Mode: BUILD (text-only patch proposal mode — native tool calling is unavailabl
 
   return `${base}
 Mode: BUILD.
+- Default to action: inspect, implement, run the relevant checks, diagnose failures, and iterate until the request is complete or a concrete blocker remains.
 - Inspect files with read_file (supports start_line/end_line), search_files (supports regex), and list_files as needed.
 - To modify an existing file, prefer \`edit_file\` (surgical search-and-replace) so unrelated lines stay untouched.
 - To create a new file or rewrite a small file, use \`write_file\`. To delete a file, use \`delete_file\`. To edit multiple files in one atomic transaction, use \`propose_patch\`.
 - Always preserve unrelated user edits and never include line-number prefixes in file contents.
-- Verify changes using \`run_task\` when authorized. Always report the actual captured command output and exit code; never claim a test passed without executing it.`;
+- Verify changes using \`run_task\`. In Workspace Automation it can run configured tasks or direct commands inside the workspace. Always report the actual captured command output and exit code; never claim a test passed without executing it.`;
 }
 
 export class MalvekAgent {
@@ -577,19 +583,8 @@ export class MalvekAgent {
           break;
         }
 
-        const editToolNames = new Set(['propose_patch', 'edit_file', 'write_file', 'delete_file']);
-        if (
-          isTextEmbeddedBatch &&
-          proposals.length > 0 &&
-          turnToolCalls.every((t) => editToolNames.has(t.name))
-        ) {
-          persistAndEmitRun({
-            status: 'completed',
-            usage: accumulatedUsage,
-            finishedAt: new Date().toISOString()
-          });
-          break;
-        }
+        // Text-embedded tool calls are common with local models. Continue after edits so
+        // the model can inspect results and verify them like a native tool-calling model.
       }
 
       if (run.status === 'streaming' || run.status === 'planning' || run.status === 'testing' || run.status === 'applying') {
@@ -851,10 +846,12 @@ export class MalvekAgent {
           (t) => t.name.toLowerCase() === requestedName.toLowerCase() || t.id === requestedName
         );
 
-        const canAutoRun =
+        const directCommand = args.command ? String(args.command).trim() : '';
+        const canRunConfigured =
           ctx.workspace.approvalMode === 'workspace-automation' && matchedTask && matchedTask.autoApprove;
+        const canRunDirect = ctx.workspace.approvalMode === 'workspace-automation' && directCommand.length > 0;
 
-        if (!canAutoRun) {
+        if (!canRunConfigured && !canRunDirect) {
           this.storage.recordApprovalDecision(ctx.run.id, null, 'denied', 'task-not-auto-approved');
           saveLog(
             'denied',
@@ -863,20 +860,29 @@ export class MalvekAgent {
           return JSON.stringify({
             status: 'denied',
             reason:
-              'Task is not pre-authorized for automatic execution. Ask the developer to run it from the Task Runner or authorize it in Workspace Automation settings.'
+              'Enable Workspace Automation, provide a direct command, or pre-authorize the named task in Workspace settings.'
           });
         }
+
+        const taskName = matchedTask?.name ?? directCommand;
+        const command = matchedTask?.command ?? directCommand;
+        const commandArgs = matchedTask?.args ?? (Array.isArray(args.args) ? args.args.map(String) : []);
+        const cwdRelative = matchedTask?.cwd ?? String(args.cwd ?? '.');
+        const allowNetwork = matchedTask?.allowNetwork ?? Boolean(args.allow_network);
+        const requestedTimeout = Number(args.timeout_ms ?? 120_000);
+        const timeoutMs = Math.min(1_800_000, Math.max(1_000, Number.isFinite(requestedTimeout) ? requestedTimeout : 120_000));
 
         ctx.onStatusChange('testing');
         const result = await this.taskRunner.execute({
           workspaceId: ctx.workspace.id,
           workspaceRoot: ctx.workspace.rootPath,
           runId: ctx.run.id,
-          taskName: matchedTask.name,
-          command: matchedTask.command,
-          args: matchedTask.args,
-          cwdRelative: matchedTask.cwd,
-          allowNetwork: matchedTask.allowNetwork,
+          taskName,
+          command,
+          args: commandArgs,
+          cwdRelative,
+          allowNetwork,
+          timeoutMs,
           signal: ctx.controller.signal,
           onStart: (task) => {
             this.storage.saveTaskRun(task);
@@ -892,7 +898,7 @@ export class MalvekAgent {
 
         saveLog(
           result.exitCode === 0 ? 'executed' : 'failed',
-          `Task "${matchedTask.name}" exited with code ${result.exitCode ?? 'null'}`
+          `Task "${taskName}" exited with code ${result.exitCode ?? 'null'}`
         );
         return JSON.stringify({
           taskId: result.id,

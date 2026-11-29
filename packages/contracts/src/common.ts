@@ -24,7 +24,7 @@ export const AppPreferencesSchema = z.object({
   defaultModelId: z.string().nullable().default(null),
   inlineProviderProfileId: z.string().nullable().default(null),
   inlineModelId: z.string().nullable().default(null),
-  defaultApprovalMode: z.enum(['read-only', 'review-before-apply', 'workspace-automation']).default('review-before-apply'),
+  defaultApprovalMode: z.enum(['read-only', 'review-before-apply', 'workspace-automation']).default('workspace-automation'),
   defaultInstructions: z.string().default(''),
   historyRetentionDays: z.number().int().min(1).max(3650).default(90)
 });

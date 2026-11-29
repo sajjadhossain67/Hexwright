@@ -632,6 +632,37 @@ describe('Core Malvek agent loop, two-file regression, selective undo, conflicts
       const hasTool = (body.messages ?? []).some((m) => m.role === 'tool');
       res.writeHead(200, { 'Content-Type': 'application/json' });
 
+      if (lastUser.includes('DIRECT_COMMAND') && !hasTool) {
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: 'tool_calls',
+                message: {
+                  role: 'assistant',
+                  content: 'Running a direct verification command.',
+                  tool_calls: [
+                    {
+                      id: 'tc_direct_1',
+                      type: 'function',
+                      function: {
+                        name: 'run_task',
+                        arguments: JSON.stringify({
+                          command: process.execPath,
+                          args: ['-e', 'process.stdout.write("direct-command-ok")'],
+                          timeout_ms: 10_000
+                        })
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          })
+        );
+        return;
+      }
+
       if (lastUser.includes('TEXT_SR_AUTO')) {
         res.end(
           JSON.stringify({
@@ -756,6 +787,23 @@ describe('Core Malvek agent loop, two-file regression, selective undo, conflicts
       expect(fs.readFileSync(path.join(repoDir, 'src', 'pricing.mjs'), 'utf8')).toContain('subtotal - subtotal');
       expect(fs.existsSync(path.join(repoDir, 'src', 'nested', 'helper.mjs'))).toBe(false);
 
+      const directCommandRes = await backend.startRun({
+        workspaceId: workspace.id,
+        mode: 'build',
+        prompt: 'DIRECT_COMMAND verify the workspace',
+        providerProfileId: profile.id,
+        modelId: 'surgical-coder',
+        referencedFiles: [],
+        pinnedFiles: [],
+        excludedFiles: [],
+        openBuffers: [],
+        confirmedHostedSwitch: false
+      });
+      expect(directCommandRes.run.status).toBe('completed');
+      expect(directCommandRes.tasks).toHaveLength(1);
+      expect(directCommandRes.tasks[0]?.stdout).toBe('direct-command-ok');
+      expect(directCommandRes.tasks[0]?.exitCode).toBe(0);
+
       // Selective undo on delete_file restores the deleted file from WAL checkpoint!
       const delProposal = res.proposals[2]!;
       const undoDel = await backend.undoPatch({ proposalId: delProposal.id, openBuffers: [] });
@@ -813,7 +861,9 @@ describe('Core Malvek agent loop, two-file regression, selective undo, conflicts
         messages?: Array<{ role: string; content: string }>;
       };
       const userMsgs = (body.messages ?? []).filter((m) => m.role === 'user');
-      capturedPromptContext = userMsgs[userMsgs.length - 1]?.content ?? '';
+      // The autonomous loop makes a second request after applying an embedded tool call.
+      // Preserve the initial assembled workspace context rather than the later tool result.
+      capturedPromptContext ||= userMsgs.find((m) => m.content.includes('Workspace File Tree'))?.content ?? '';
       const hasToolMsg = (body.messages ?? []).some((m) => m.role === 'tool');
 
       res.writeHead(200, { 'Content-Type': 'application/json' });
