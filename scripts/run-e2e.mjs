@@ -258,8 +258,9 @@ try {
   // Capture Liquid Glass Dark screenshot
   await page.screenshot({ path: path.join(screenshotDir, 'hexwright-glass-dark.png') });
 
-  // Switch to Build mode -> propose patch -> preview diff -> apply -> verify file -> undo
+  // Switch to Build mode (Review policy so we explicitly test Diff Review + Apply) -> propose patch -> preview diff -> apply -> verify file -> undo
   await page.click('[data-testid="agent-mode-build"]');
+  await page.click('[data-testid="btn-policy-review"]');
   await page.fill('[data-testid="input-malvek-prompt"]', 'Fix the discount bug in src/pricing.mjs');
   await page.click('[data-testid="btn-malvek-send"]');
   await page.waitForSelector('[data-testid="tab-patch-review"]', { timeout: 15000 });

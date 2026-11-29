@@ -83,9 +83,44 @@ function applySearchReplaceBlocks(
       continue;
     }
 
+    // 3. Strip accidental line-number prefixes ("6: ...") copied by local models from numbered context excerpts
+    const stripLineNums = (text: string): string => text.replace(/(^|\n)\s*\d+:\s?/g, '$1');
+    const strippedSearch = stripLineNums(normSearch);
+    if (strippedSearch !== normSearch && strippedSearch.trim().length > 0) {
+      const strippedReplace = stripLineNums(normReplace);
+      const strippedSearchLines = strippedSearch.split('\n');
+      let strippedMatchStart = -1;
+      for (let lineIdx = 0; lineIdx <= origLines.length - strippedSearchLines.length; lineIdx++) {
+        let ok = true;
+        for (let j = 0; j < strippedSearchLines.length; j++) {
+          if ((origLines[lineIdx + j] ?? '').trim() !== (strippedSearchLines[j] ?? '').trim()) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          strippedMatchStart = lineIdx;
+          break;
+        }
+      }
+      if (strippedMatchStart >= 0) {
+        origLines.splice(strippedMatchStart, strippedSearchLines.length, ...strippedReplace.split('\n'));
+        working = origLines.join('\n');
+        continue;
+      }
+    }
+
+    const symbolHints = origLines
+      .map((line, idx) => ({ line: line.trim(), num: idx + 1 }))
+      .filter(({ line }) => /^(?:def |async def |class |export |function |const |interface |type )/.test(line))
+      .slice(0, 12)
+      .map(({ line, num }) => `L${num}: ${line.slice(0, 90)}`)
+      .join(' | ');
+    const hintSuffix = symbolHints ? ` Actual definitions in file: ${symbolHints}.` : '';
+
     throw new HexwrightError(
       'FILE_CONFLICT',
-      `Could not find target snippet in "${relativePath}" for edit block #${i + 1}. Call read_file to inspect exact current lines before retrying.`
+      `Could not find target snippet in "${relativePath}" for edit block #${i + 1}. Call read_file to inspect exact current lines before retrying.${hintSuffix}`
     );
   }
 
