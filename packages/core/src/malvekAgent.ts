@@ -15,7 +15,7 @@ import {
   WorkspaceSettings
 } from '@hexwright/contracts';
 import { extractTextEmbeddedToolCalls, parseTextOnlyPatchProposals, ProviderRegistry } from '@hexwright/providers';
-import { IsolatedTaskRunner, LocalInferenceManager, normalizeRelativePath, WorkspaceFileSystem } from '@hexwright/runtime';
+import { findMatchingWorkspacePath, IsolatedTaskRunner, LocalInferenceManager, normalizeRelativePath, WorkspaceFileSystem } from '@hexwright/runtime';
 import { HexwrightStorage } from '@hexwright/storage';
 import { ContextAssembler } from './contextAssembler.js';
 import { PatchEngine, ProposedEditInput } from './patchEngine.js';
@@ -193,7 +193,7 @@ Mode: BUILD (text-emulated tools — native tool calling is unavailable for this
 Mode: BUILD (autonomous file-editing mode).
 - CRITICAL RULE: NEVER reply with a prose checklist of changes you "should" make or partial placeholder snippets like "# Rest of the code...". You MUST actually call tools to inspect real workspace files and write real edits to disk.
 - If the target source files are not in your context yet, call \`list_files\` or \`read_file\` FIRST to inspect the real codebase — never guess file paths or invent code without reading the files.
-- To modify an existing file, call \`edit_file\` (surgical search-and-replace) so unrelated lines stay untouched.
+- To modify an existing file, call \`edit_file\` (surgical search-and-replace) so unrelated lines stay untouched. \`old_string\` must match exact existing code in the file (read it with \`read_file\` first), and \`new_string\` must contain your modified replacement (they must never be identical).
 - To create a new file or rewrite a small file, call \`write_file\`. To delete a file, call \`delete_file\`. To edit multiple files in one atomic transaction, call \`propose_patch\`.
 - Always preserve unrelated user edits and never include line-number prefixes in file contents.
 - Verify changes using \`run_task\` when tests/linters exist. Do NOT run \`git init\`, \`git add\`, or \`git commit\` unless explicitly asked by the user. Always report the actual captured command output and exit code; never claim a test passed without executing it.`;
@@ -366,12 +366,19 @@ export class MalvekAgent {
     ];
     for (const m of existingMessages.slice(-12)) {
       if (m.role === 'user' || m.role === 'assistant') {
-        conversation.push({ role: m.role, content: m.content });
+        const content =
+          m.role === 'assistant' && m.content.length > 2000
+            ? `${m.content.slice(0, 2000)}\n\n[...previous response truncated for context brevity...]`
+            : m.content;
+        conversation.push({ role: m.role, content });
       }
     }
-    const userTurnContent = assembled.renderedContextText
+    let userTurnContent = assembled.renderedContextText
       ? `${assembled.renderedContextText}\n\n## User Request\n${request.prompt}`
       : request.prompt;
+    if (request.mode === 'build') {
+      userTurnContent += `\n\n[CRITICAL BUILD MODE INSTRUCTION: You are in BUILD mode. You must NOT reply with conversational explanations, roadmaps, or sample code in text. You must immediately invoke one or more tools (such as read_file, edit_file, write_file, propose_patch, or run_task) to inspect and edit the workspace files. Call the tool now.]`;
+    }
     conversation.push({
       role: 'user',
       content: userTurnContent,
@@ -387,8 +394,9 @@ export class MalvekAgent {
     let turnsWithoutNewEditAfterProposal = 0;
     let patchFormatRecoveryAttempts = 0;
     let noEditRecoveryAttempts = 0;
-    const buildRequiresEdits = request.mode === 'build' &&
-      /\b(?:fix|edit|implement|create|add|update|change|remove|delete|refactor|rewrite|write|build|make|develop|generate|production[ -]?ready)\b/i.test(request.prompt);
+    const buildRequiresEdits =
+      request.mode === 'build' &&
+      /\b(?:fix|edit|implement|create|add|update|change|remove|delete|refactor|rewrite|write|build|make|develop|generate|production[ -]?ready|complete|finish|apply|solve|integrate|wire|setup|port|patch|modify)\b/i.test(request.prompt);
 
     try {
       for (let turn = 0; turn < MAX_AGENT_TURNS; turn++) {
@@ -457,66 +465,82 @@ export class MalvekAgent {
                     ? { relativePath: e.relativePath, kind: e.kind, searchReplaces: e.searchReplaces }
                     : { relativePath: e.relativePath, kind: e.kind, content: e.content }
               );
-              const proposal = await this.patchEngine.createProposal({
-                runId: run.id,
-                workspaceId: workspace.id,
-                workspaceRoot: workspace.rootPath,
-                summary: `Text-mode patch proposal (${editInputs.length} file${editInputs.length === 1 ? '' : 's'})`,
-                source: 'text_patch',
-                edits: editInputs,
-                openBuffers: request.openBuffers
-              });
-              proposals.push(proposal);
-              this.emitEvent({ type: 'patch_proposed', proposal });
-
-              if (workspace.approvalMode === 'workspace-automation' && workspace.autoApproveEdits) {
-                persistAndEmitRun({ status: 'applying' });
-                const applied = await this.patchEngine.applyProposal({
-                  proposalId: proposal.id,
+              try {
+                const proposal = await this.patchEngine.createProposal({
+                  runId: run.id,
+                  workspaceId: workspace.id,
                   workspaceRoot: workspace.rootPath,
+                  summary: `Text-mode patch proposal (${editInputs.length} file${editInputs.length === 1 ? '' : 's'})`,
+                  source: 'text_patch',
+                  edits: editInputs,
                   openBuffers: request.openBuffers
                 });
-                const pIdx = proposals.findIndex((p) => p.id === applied.proposal.id);
-                if (pIdx >= 0) proposals[pIdx] = applied.proposal;
-                this.emitEvent({ type: 'patch_updated', proposal: applied.proposal });
+                proposals.push(proposal);
+                this.emitEvent({ type: 'patch_proposed', proposal });
+
+                if (workspace.approvalMode === 'workspace-automation' && workspace.autoApproveEdits) {
+                  persistAndEmitRun({ status: 'applying' });
+                  const applied = await this.patchEngine.applyProposal({
+                    proposalId: proposal.id,
+                    workspaceRoot: workspace.rootPath,
+                    openBuffers: request.openBuffers
+                  });
+                  const pIdx = proposals.findIndex((p) => p.id === applied.proposal.id);
+                  if (pIdx >= 0) proposals[pIdx] = applied.proposal;
+                  this.emitEvent({ type: 'patch_updated', proposal: applied.proposal });
+                  persistAndEmitRun({
+                    status: applied.conflicts.length > 0 ? 'awaiting_approval' : 'completed',
+                    usage: accumulatedUsage,
+                    finishedAt: new Date().toISOString()
+                  });
+                  break;
+                }
+
                 persistAndEmitRun({
-                  status: applied.conflicts.length > 0 ? 'awaiting_approval' : 'completed',
+                  status: 'awaiting_approval',
                   usage: accumulatedUsage,
                   finishedAt: new Date().toISOString()
                 });
                 break;
+              } catch (patchErr) {
+                if (patchFormatRecoveryAttempts < 2) {
+                  patchFormatRecoveryAttempts++;
+                  conversation.push({ role: 'assistant', content: turnText.slice(0, 1000) });
+                  conversation.push({
+                    role: 'user',
+                    content: `The patch in your response could not be applied cleanly: ${patchErr instanceof Error ? patchErr.message : String(patchErr)}. Please call read_file to inspect the real file contents, then use edit_file or write_file to apply the change.`
+                  });
+                  continue;
+                }
               }
-
-              persistAndEmitRun({
-                status: 'awaiting_approval',
-                usage: accumulatedUsage,
-                finishedAt: new Date().toISOString()
-              });
-              break;
             }
 
             const looksLikeUnappliedCode = /```[\s\S]*```|<tool_call>|<<<<<<<\s*SEARCH|^\s*(?:diff --git|---\s+a\/)/m.test(turnText);
             if (looksLikeUnappliedCode && patchFormatRecoveryAttempts < 2) {
               patchFormatRecoveryAttempts++;
-              conversation.push({ role: 'assistant', content: turnText });
+              conversation.push({ role: 'assistant', content: turnText.slice(0, 1000) });
               conversation.push({
                 role: 'user',
-                content: 'Your previous response contained code but Hexwright could not identify a valid workspace edit. Re-emit the change using exactly one <tool_call> JSON request, a ```hexwright-file path="relative/path" block containing the complete file, or a standard ```diff block with --- a/path and +++ b/path headers. Do not explain the format.'
+                content: supportsTools
+                  ? 'Your previous response contained code in text without calling any tools. In BUILD mode, you must call a tool: invoke read_file to inspect the real file, or edit_file / write_file to apply changes to disk. Call the tool now.'
+                  : 'Your previous response contained code but Hexwright could not identify a valid workspace edit. Re-emit the change using exactly one <tool_call> JSON request, a ```hexwright-file path="relative/path" block containing the complete file, or a standard ```diff block with --- a/path and +++ b/path headers. Do not explain the format.'
               });
               continue;
             }
 
-            if (buildRequiresEdits && proposals.length === 0 && noEditRecoveryAttempts < 2) {
+            if (buildRequiresEdits && proposals.length === 0 && tasks.length === 0 && noEditRecoveryAttempts < 2) {
               noEditRecoveryAttempts++;
-              conversation.push({ role: 'assistant', content: turnText });
+              conversation.push({ role: 'assistant', content: turnText.slice(0, 1000) });
               conversation.push({
                 role: 'user',
-                content: 'This is Build mode, but you have not changed any workspace file. Do not return another explanation or sample. Inspect any remaining context you need, then use edit_file, write_file, delete_file, or propose_patch to implement the requested change in the real workspace. After editing, run the relevant verification command.'
+                content: supportsTools
+                  ? 'This is Build mode, but you replied with text without calling any tools or modifying any files. You must call a tool now: call read_file to inspect any file you need, or call edit_file / write_file to make changes to the codebase. Invoke a tool immediately.'
+                  : 'This is Build mode, but you have not changed any workspace file. Do not return another explanation or sample. Emit a <tool_call> request to read or edit files.'
               });
               continue;
             }
 
-            if (buildRequiresEdits && proposals.length === 0) {
+            if (buildRequiresEdits && proposals.length === 0 && tasks.length === 0) {
               throw new HexwrightError(
                 'PROVIDER_PROTOCOL_ERROR',
                 `The selected model completed Build mode without emitting a usable file edit after ${noEditRecoveryAttempts + 1} attempts. Try a stronger coding model or explicitly name the target file.`,
@@ -669,10 +693,15 @@ export class MalvekAgent {
         }
 
         const editToolNames = new Set(['propose_patch', 'edit_file', 'write_file', 'delete_file']);
+        const readToolNames = new Set(['read_file', 'list_files', 'search_files']);
         const madeEditThisTurn = turnToolCalls.some((t) => editToolNames.has(t.name));
-        if (proposals.length > 0) {
-          turnsWithoutNewEditAfterProposal = madeEditThisTurn ? 0 : turnsWithoutNewEditAfterProposal + 1;
-          if (profile.isLocal && turnsWithoutNewEditAfterProposal >= 3) {
+        const readFilesThisTurn = turnToolCalls.some((t) => readToolNames.has(t.name));
+
+        if (madeEditThisTurn || readFilesThisTurn) {
+          turnsWithoutNewEditAfterProposal = 0;
+        } else if (proposals.length > 0) {
+          turnsWithoutNewEditAfterProposal++;
+          if (profile.isLocal && turnsWithoutNewEditAfterProposal >= 4) {
             persistAndEmitRun({
               status: 'completed',
               usage: accumulatedUsage,
@@ -864,8 +893,11 @@ export class MalvekAgent {
     };
 
     try {
+      const bufferPaths = ctx.request.openBuffers.map((b) => b.relativePath);
+
       if (ctx.tc.name === 'read_file') {
-        const rel = normalizeRelativePath(String(args.path ?? ''));
+        const rawPath = String(args.path ?? '');
+        const rel = findMatchingWorkspacePath(ctx.workspace.rootPath, rawPath, bufferPaths);
         const openBuf = ctx.request.openBuffers.find((b) => normalizeRelativePath(b.relativePath) === rel);
         let content: string;
         if (openBuf) {
@@ -904,7 +936,8 @@ export class MalvekAgent {
       }
 
       if (ctx.tc.name === 'edit_file') {
-        const rel = String(args.path ?? '');
+        const rawPath = String(args.path ?? '');
+        const rel = findMatchingWorkspacePath(ctx.workspace.rootPath, rawPath, bufferPaths);
         const oldStr = String(args.old_string ?? '');
         const newStr = String(args.new_string ?? '');
         const replaceAll = Boolean(args.replace_all);
@@ -919,14 +952,16 @@ export class MalvekAgent {
       }
 
       if (ctx.tc.name === 'write_file') {
-        const rel = String(args.path ?? '');
+        const rawPath = String(args.path ?? '');
+        const rel = findMatchingWorkspacePath(ctx.workspace.rootPath, rawPath, bufferPaths);
         const content = args.content !== undefined ? String(args.content) : '';
         const summary = String(args.summary ?? `Write ${rel}`);
         return await commitProposalEdits(summary, [{ relativePath: rel, content }]);
       }
 
       if (ctx.tc.name === 'delete_file') {
-        const rel = String(args.path ?? '');
+        const rawPath = String(args.path ?? '');
+        const rel = findMatchingWorkspacePath(ctx.workspace.rootPath, rawPath, bufferPaths);
         const summary = String(args.summary ?? `Delete ${rel}`);
         return await commitProposalEdits(summary, [{ relativePath: rel, kind: 'delete', content: '' }]);
       }

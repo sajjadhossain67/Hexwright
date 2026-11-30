@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  findMatchingWorkspacePath,
   GitService,
   IsolatedTaskRunner,
   TerminalManager,
@@ -220,5 +221,32 @@ describe('Runtime services: FS sandbox, Unicode/spaces, TS nav, Git, PTY, Isolat
     } finally {
       delete process.env.OPENAI_API_KEY;
     }
+  });
+
+  it('resolves abbreviated, nested, and spaced workspace file paths reliably', () => {
+    const ws = makeTempDir('hex-fuzzy-paths-');
+    fs.mkdirSync(path.join(ws, 'kraken pay backend', 'accounts', 'management', 'commands'), { recursive: true });
+    fs.mkdirSync(path.join(ws, 'kraken pay Frontend', 'app', 'accounts'), { recursive: true });
+    fs.mkdirSync(path.join(ws, 'kraken pay backend', 'docs'), { recursive: true });
+
+    fs.writeFileSync(path.join(ws, 'kraken pay backend', 'accounts', 'views.py'), 'def views(): pass\n');
+    fs.writeFileSync(path.join(ws, 'kraken pay backend', 'accounts', 'management', 'commands', 'invite_user.py'), 'class Command: pass\n');
+    fs.writeFileSync(path.join(ws, 'kraken pay Frontend', 'app', 'page.tsx'), 'export default function Page() {}\n');
+    fs.writeFileSync(path.join(ws, 'kraken pay Frontend', 'app', 'accounts', 'page.tsx'), 'export default function AccountsPage() {}\n');
+    fs.writeFileSync(path.join(ws, 'kraken pay backend', 'docs', 'MIGRATION_AND_RELEASE.md'), '# Migration\n');
+
+    // Exact match
+    expect(findMatchingWorkspacePath(ws, 'kraken pay backend/accounts/views.py')).toBe('kraken pay backend/accounts/views.py');
+
+    // Suffix / shorthand matches
+    expect(findMatchingWorkspacePath(ws, 'backend/accounts/views.py')).toBe('kraken pay backend/accounts/views.py');
+    expect(findMatchingWorkspacePath(ws, 'accounts/views.py')).toBe('kraken pay backend/accounts/views.py');
+    expect(findMatchingWorkspacePath(ws, 'invite_user.py')).toBe('kraken pay backend/accounts/management/commands/invite_user.py');
+    expect(findMatchingWorkspacePath(ws, 'frontend/app/page.tsx')).toBe('kraken pay Frontend/app/page.tsx');
+    expect(findMatchingWorkspacePath(ws, 'app/accounts/page.tsx')).toBe('kraken pay Frontend/app/accounts/page.tsx');
+    expect(findMatchingWorkspacePath(ws, 'MIGRATION_AND_RELEASE.md')).toBe('kraken pay backend/docs/MIGRATION_AND_RELEASE.md');
+
+    // Completely new file keeps its requested path
+    expect(findMatchingWorkspacePath(ws, 'src/new_feature.ts')).toBe('src/new_feature.ts');
   });
 });

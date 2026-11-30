@@ -220,8 +220,23 @@ export class ContextAssembler {
         .filter((f) => !excludedSet.has(f) && !isIgnored(f));
 
       if (allFiles.length > 0) {
-        const treeSample = allFiles.slice(0, 120).join('\n');
-        const renderedTree = `## Workspace File Tree (${allFiles.length} files)\n\`\`\`\n${treeSample}${allFiles.length > 120 ? '\n...(truncated)' : ''}\n\`\`\``;
+        let treeSampleFiles = allFiles;
+        if (allFiles.length > 400) {
+          const byTopDir = new Map<string, string[]>();
+          for (const f of allFiles) {
+            const top = f.includes('/') ? f.split('/')[0]! : '.';
+            const list = byTopDir.get(top) ?? [];
+            list.push(f);
+            byTopDir.set(top, list);
+          }
+          const perDirQuota = Math.max(20, Math.floor(400 / byTopDir.size));
+          treeSampleFiles = [];
+          for (const list of byTopDir.values()) {
+            treeSampleFiles.push(...list.slice(0, perDirQuota));
+          }
+        }
+        const treeSample = treeSampleFiles.join('\n');
+        const renderedTree = `## Workspace File Tree (${allFiles.length} files)\n\`\`\`\n${treeSample}${allFiles.length > treeSampleFiles.length ? '\n...(truncated)' : ''}\n\`\`\``;
         candidates.push({
           priority: 1.5,
           rendered: renderedTree,
@@ -230,7 +245,7 @@ export class ContextAssembler {
             kind: 'instructions',
             pinned: false,
             estimatedChars: renderedTree.length,
-            reason: `Workspace file map (${Math.min(120, allFiles.length)} paths)`
+            reason: `Workspace file map (${treeSampleFiles.length} paths)`
           }
         });
 
@@ -243,7 +258,7 @@ export class ContextAssembler {
         });
 
         for (const matchedFile of filenameMatches.slice(0, 4)) {
-          await addFile(matchedFile, 'referenced_file', false, 5.5, 'Filename matched prompt keyword');
+          await addFile(matchedFile, 'referenced_file', false, 2.5, 'Filename matched prompt keyword');
         }
       }
     } catch {

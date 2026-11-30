@@ -117,6 +117,115 @@ export function resolveWorkspacePath(workspaceRoot: string, targetRelativePath: 
   return candidate;
 }
 
+export function findMatchingWorkspacePath(
+  workspaceRoot: string,
+  requestedRel: string,
+  openBufferPaths: string[] = []
+): string {
+  const norm = normalizeRelativePath(requestedRel.trim().replace(/^['"`]|['"`]$/g, ''));
+  if (!norm) return norm;
+
+  // 1. Direct match on disk
+  try {
+    const absDirect = path.resolve(workspaceRoot, norm);
+    if (fsSync.existsSync(absDirect)) return norm;
+  } catch {
+    // ignore
+  }
+
+  // 2. Direct match in open buffers
+  const bufMatch = openBufferPaths.find((b) => normalizeRelativePath(b) === norm);
+  if (bufMatch) return normalizeRelativePath(bufMatch);
+
+  // Gather existing workspace files
+  const files: string[] = [];
+  const walk = (dir: string): void => {
+    try {
+      for (const e of fsSync.readdirSync(dir, { withFileTypes: true })) {
+        if (DEFAULT_IGNORED_DIRS.has(e.name)) continue;
+        const full = path.join(dir, e.name);
+        if (e.isDirectory()) {
+          walk(full);
+        } else {
+          files.push(normalizeRelativePath(path.relative(workspaceRoot, full)));
+        }
+      }
+    } catch {
+      // ignore
+    }
+  };
+  try {
+    walk(path.resolve(workspaceRoot));
+  } catch {
+    return norm;
+  }
+
+  const allCandidates = [...new Set([...files, ...openBufferPaths.map(normalizeRelativePath)])];
+  const normLower = norm.toLowerCase();
+
+  // 3. Exact suffix match (e.g. 'accounts/views.py' matching 'kraken pay backend/accounts/views.py')
+  const suffixMatches = allCandidates.filter(
+    (c) => c.toLowerCase().endsWith('/' + normLower) || c.toLowerCase() === normLower
+  );
+  if (suffixMatches.length === 1) return suffixMatches[0]!;
+
+  // 4. Right-to-left segment scoring
+  // E.g. 'backend/accounts/views.py' vs 'kraken pay backend/accounts/views.py'
+  // or 'frontend/app/page.tsx' vs 'kraken pay Frontend/app/page.tsx'
+  const normSegments = normLower.split('/');
+  let bestCandidate: string | null = null;
+  let bestScore = 0;
+  let bestLenDiff = Infinity;
+
+  for (const c of allCandidates) {
+    const cSegments = c.toLowerCase().split('/');
+    if (cSegments[cSegments.length - 1] !== normSegments[normSegments.length - 1]) continue;
+
+    let score = 0;
+    let nIdx = normSegments.length - 1;
+    let cIdx = cSegments.length - 1;
+
+    while (nIdx >= 0 && cIdx >= 0) {
+      const nSeg = normSegments[nIdx]!;
+      const cSeg = cSegments[cIdx]!;
+      if (
+        cSeg === nSeg ||
+        cSeg.endsWith(' ' + nSeg) ||
+        cSeg.endsWith('-' + nSeg) ||
+        cSeg.endsWith('_' + nSeg) ||
+        (nIdx === 0 && cSeg.includes(nSeg))
+      ) {
+        score++;
+        nIdx--;
+        cIdx--;
+      } else {
+        break;
+      }
+    }
+
+    if (score === normSegments.length) {
+      const lenDiff = Math.abs(cSegments.length - normSegments.length);
+      if (score > bestScore || (score === bestScore && lenDiff < bestLenDiff)) {
+        bestScore = score;
+        bestLenDiff = lenDiff;
+        bestCandidate = c;
+      }
+    }
+  }
+
+  if (bestCandidate) return bestCandidate;
+
+  // 5. Unique basename match (e.g. 'invite_user.py' matching 'kraken pay backend/accounts/management/commands/invite_user.py')
+  const baseName = normSegments[normSegments.length - 1]!;
+  const baseMatches = allCandidates.filter((c) => {
+    const cBase = c.toLowerCase().split('/').pop();
+    return cBase === baseName;
+  });
+  if (baseMatches.length === 1) return baseMatches[0]!;
+
+  return norm;
+}
+
 export function buildIgnoreMatcher(workspaceRoot: string, extraExclusions: string[] = []): (relPath: string) => boolean {
   const ig = ignoreFactory();
   ig.add([
@@ -220,7 +329,18 @@ export class WorkspaceFileSystem {
     workspaceRoot: string,
     relativePath: string
   ): Promise<{ relativePath: string; content: string; hash: string; language: string }> {
-    const absPath = resolveWorkspacePath(workspaceRoot, relativePath);
+    let resolvedRel = relativePath;
+    let absPath: string;
+    try {
+      absPath = resolveWorkspacePath(workspaceRoot, relativePath);
+      if (!fsSync.existsSync(absPath)) {
+        resolvedRel = findMatchingWorkspacePath(workspaceRoot, relativePath);
+        absPath = resolveWorkspacePath(workspaceRoot, resolvedRel);
+      }
+    } catch {
+      resolvedRel = findMatchingWorkspacePath(workspaceRoot, relativePath);
+      absPath = resolveWorkspacePath(workspaceRoot, resolvedRel);
+    }
     try {
       const content = await fs.readFile(absPath, 'utf8');
       const normalized = normalizeRelativePath(path.relative(path.resolve(workspaceRoot), absPath));

@@ -174,9 +174,17 @@ export function extractTextEmbeddedToolCalls(rawText: string): ToolCallRequest[]
 
   // 4. Raw JSON object if entire response is JSON, or inline balanced JSON tool-call object inside prose
   if (candidateJsonStrings.length === 0) {
+    let parsedEntire = false;
     if (cleaned.startsWith('{') || cleaned.startsWith('[')) {
-      candidateJsonStrings.push(cleaned);
-    } else if (cleaned.includes('"name"') && (cleaned.includes('"arguments"') || cleaned.includes('"parameters"'))) {
+      try {
+        JSON.parse(cleaned);
+        candidateJsonStrings.push(cleaned);
+        parsedEntire = true;
+      } catch {
+        // Not a single valid JSON document; proceed to balanced brace extraction
+      }
+    }
+    if (!parsedEntire && (cleaned.includes('"name"') || cleaned.includes('"arguments"') || cleaned.includes('"edits"'))) {
       let depth = 0;
       let start = -1;
       let inStr = false;
@@ -202,7 +210,7 @@ export function extractTextEmbeddedToolCalls(rawText: string): ToolCallRequest[]
           depth--;
           if (depth === 0 && start >= 0) {
             const slice = cleaned.slice(start, i + 1);
-            if (slice.includes('"name"')) {
+            if (slice.includes('"name"') || slice.includes('"edits"')) {
               candidateJsonStrings.push(slice);
             }
             start = -1;
@@ -331,7 +339,7 @@ export function parseTextOnlyPatchProposals(text: string, fallbackPaths: string[
   const diffBlockRegex = /```diff\r?\n([\s\S]*?)```/g;
   while ((match = diffBlockRegex.exec(text)) !== null) {
     const rawDiff = match[1] ?? '';
-    const segments = rawDiff.split(/(?=^---\s+)/m).filter((s) => s.trim().length > 0);
+    const segments = rawDiff.split(/(?=(?:^diff --git|^---\s+[ab]\/))/m).filter((s) => s.trim().length > 0);
     for (const seg of segments) {
       const plusMatch = /^\+\+\+\s+(?:b\/)?([^\r\n\t]+)/m.exec(seg);
       const relPath = plusMatch?.[1]?.trim();
@@ -360,6 +368,18 @@ export function parseTextOnlyPatchProposals(text: string, fallbackPaths: string[
     const relPath = match[1]?.trim();
     const body = match[2] ?? '';
     if (relPath && looksLikeWorkspaceFilePath(relPath)) {
+      results.push({ relativePath: relPath, mode: 'replace-file', content: body });
+    }
+  }
+  if (results.length > 0) return results;
+
+  // Pattern 6b: Fenced code block where the first non-empty line is a file path comment (# path/to/file or // path/to/file)
+  const fileCommentInFenceRegex =
+    /```[a-zA-Z0-9_+-]*\r?\n\s*(?:#|\/\/|\/\*)\s*([-A-Za-z0-9_ ./\\]+\.[A-Za-z0-9]{1,10})(?:\s*\*\/)?\r?\n([\s\S]*?)```/g;
+  while ((match = fileCommentInFenceRegex.exec(text)) !== null) {
+    const relPath = match[1]?.trim();
+    const body = match[2] ?? '';
+    if (relPath && looksLikeWorkspaceFilePath(relPath) && !body.includes('# Rest of the code') && !body.includes('// ...')) {
       results.push({ relativePath: relPath, mode: 'replace-file', content: body });
     }
   }

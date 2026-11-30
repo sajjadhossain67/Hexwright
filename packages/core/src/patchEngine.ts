@@ -9,7 +9,7 @@ import {
   UndoConflict,
   UndoResult
 } from '@hexwright/contracts';
-import { normalizeRelativePath, resolveWorkspacePath, sha256, WorkspaceFileSystem } from '@hexwright/runtime';
+import { findMatchingWorkspacePath, normalizeRelativePath, resolveWorkspacePath, sha256, WorkspaceFileSystem } from '@hexwright/runtime';
 import { CheckpointEntry, CheckpointRecord, HexwrightStorage } from '@hexwright/storage';
 import { OpenBufferInput } from './contextAssembler.js';
 
@@ -45,6 +45,13 @@ function applySearchReplaceBlocks(
       throw new HexwrightError(
         'VALIDATION_ERROR',
         `Search block #${i + 1} for "${relativePath}" cannot be empty.`
+      );
+    }
+
+    if (normSearch === normReplace) {
+      throw new HexwrightError(
+        'VALIDATION_ERROR',
+        `Search block #${i + 1} for "${relativePath}" has identical old_string and new_string. You must provide the actual modified code in new_string.`
       );
     }
 
@@ -125,6 +132,50 @@ function applySearchReplaceBlocks(
   }
 
   return usesCrlf ? working.replace(/\n/g, '\r\n') : working;
+}
+
+function applyFuzzyDiffAsSearchReplace(original: string, diffText: string, relPath: string): string | false {
+  const hunkMatches = [...diffText.matchAll(/@@[^\n]*@@\r?\n([\s\S]*?)(?=(?:@@[^\n]*@@|\r?\n---|\r?\ndiff --git|$))/g)];
+  if (hunkMatches.length === 0) return false;
+
+  let working = original;
+  for (const hm of hunkMatches) {
+    const hunkBody = hm[1] ?? '';
+    const lines = hunkBody.split(/\r?\n/);
+    const searchLines: string[] = [];
+    const replaceLines: string[] = [];
+    for (const l of lines) {
+      if (l.startsWith('---') || l.startsWith('+++') || l.startsWith('\\')) continue;
+      if (l.startsWith('-')) {
+        searchLines.push(l.slice(1));
+      } else if (l.startsWith('+')) {
+        replaceLines.push(l.slice(1));
+      } else if (l.startsWith(' ')) {
+        searchLines.push(l.slice(1));
+        replaceLines.push(l.slice(1));
+      }
+    }
+    const search = searchLines.join('\n');
+    const replace = replaceLines.join('\n');
+    if (!search || search === replace) continue;
+
+    try {
+      working = applySearchReplaceBlocks(working, [{ search, replace }], relPath);
+    } catch {
+      const pureSearch = lines.filter((l) => l.startsWith('-') && !l.startsWith('---')).map((l) => l.slice(1)).join('\n');
+      const pureReplace = lines.filter((l) => l.startsWith('+') && !l.startsWith('+++')).map((l) => l.slice(1)).join('\n');
+      if (pureSearch && pureSearch !== pureReplace) {
+        try {
+          working = applySearchReplaceBlocks(working, [{ search: pureSearch, replace: pureReplace }], relPath);
+        } catch {
+          return false;
+        }
+      } else {
+        return false;
+      }
+    }
+  }
+  return working !== original ? working : false;
 }
 
 export interface ApplyProposalResult {
@@ -221,10 +272,13 @@ export class PatchEngine {
     const bufferMap = new Map(params.openBuffers.map((b) => [normalizeRelativePath(b.relativePath), b]));
     const files: FilePatch[] = [];
 
+    const bufferPaths = params.openBuffers.map((b) => b.relativePath);
+
     for (const edit of params.edits) {
-      const rel = normalizeRelativePath(edit.relativePath);
+      const rel = findMatchingWorkspacePath(params.workspaceRoot, edit.relativePath, bufferPaths);
+      edit.relativePath = rel;
       const absPath = resolveWorkspacePath(params.workspaceRoot, rel);
-      const openBuf = bufferMap.get(rel);
+      const openBuf = bufferMap.get(rel) ?? bufferMap.get(normalizeRelativePath(edit.relativePath));
 
       let originalContent = '';
       let existed = false;
@@ -253,15 +307,23 @@ export class PatchEngine {
         proposedContent = applySearchReplaceBlocks(originalContent, edit.searchReplaces, rel);
         kind = 'modify';
       } else if (edit.unifiedDiff && edit.content === undefined) {
-        const parsedDiffs = parsePatch(edit.unifiedDiff);
-        const matchingDiff =
-          parsedDiffs.find((d) => {
-            const candidate = normalizeRelativePath(
-              (d.newFileName ?? d.oldFileName ?? '').replace(/^[ab]\//, '')
-            );
-            return candidate === rel;
-          }) ?? parsedDiffs[0];
-        const applied = matchingDiff ? applyUnifiedDiff(originalContent, matchingDiff) : false;
+        let matchingDiff: ReturnType<typeof parsePatch>[number] | undefined;
+        try {
+          const parsedDiffs = parsePatch(edit.unifiedDiff);
+          matchingDiff =
+            parsedDiffs.find((d) => {
+              const candidate = normalizeRelativePath(
+                (d.newFileName ?? d.oldFileName ?? '').replace(/^[ab]\//, '')
+              );
+              return candidate === rel;
+            }) ?? parsedDiffs[0];
+        } catch {
+          // parsePatch can throw on LLM-hallucinated hunk line count headers
+        }
+        let applied = matchingDiff ? applyUnifiedDiff(originalContent, matchingDiff) : false;
+        if (applied === false) {
+          applied = applyFuzzyDiffAsSearchReplace(originalContent, edit.unifiedDiff, rel);
+        }
         if (applied === false) {
           throw new HexwrightError(
             'FILE_CONFLICT',

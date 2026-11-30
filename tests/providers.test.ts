@@ -2,6 +2,7 @@ import http from 'node:http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { HexwrightError, ProviderProfile } from '@hexwright/contracts';
 import {
+  extractTextEmbeddedToolCalls,
   joinEndpointUrl,
   parseTextOnlyPatchProposals,
   ProviderRegistry
@@ -410,6 +411,46 @@ describe('Provider adapters conformance', () => {
 
     const extensionless = parseTextOnlyPatchProposals('```dockerfile Dockerfile\nFROM node:22\n```');
     expect(extensionless[0]?.relativePath).toBe('Dockerfile');
+
+    // Multi-file unified diff parsing
+    const multiDiffText = `\`\`\`diff
+diff --git a/backend/views.py b/backend/views.py
+--- a/backend/views.py
++++ b/backend/views.py
+@@ -1,3 +1,3 @@
+-def old(): pass
++def new(): pass
+diff --git a/frontend/App.tsx b/frontend/App.tsx
+--- a/frontend/App.tsx
++++ b/frontend/App.tsx
+@@ -1,3 +1,3 @@
+-export const A = 1;
++export const A = 2;
+\`\`\``;
+    const multiDiffEdits = parseTextOnlyPatchProposals(multiDiffText);
+    expect(multiDiffEdits).toHaveLength(2);
+    expect(multiDiffEdits[0]?.relativePath).toBe('backend/views.py');
+    expect(multiDiffEdits[1]?.relativePath).toBe('frontend/App.tsx');
+
+    // Code block with leading file path comment
+    const commentedBlockText = `\`\`\`python
+# kraken pay backend/accounts/views.py
+from django.http import HttpResponse
+
+def health(request):
+    return HttpResponse("ok")
+\`\`\``;
+    const commentedEdits = parseTextOnlyPatchProposals(commentedBlockText);
+    expect(commentedEdits).toHaveLength(1);
+    expect(commentedEdits[0]?.relativePath).toBe('kraken pay backend/accounts/views.py');
+    expect(commentedEdits[0]?.content).toContain('def health');
+
+    // Tool call followed directly by conversational prose
+    const toolCallWithProse = '{"name": "read_file", "arguments": {"path": "kraken pay backend/accounts/views.py"}}The provided code snippet is a Django application...';
+    const parsedTools = extractTextEmbeddedToolCalls(toolCallWithProse);
+    expect(parsedTools).toHaveLength(1);
+    expect(parsedTools[0]?.name).toBe('read_file');
+    expect(parsedTools[0]?.parsedArguments?.path).toBe('kraken pay backend/accounts/views.py');
   });
 
   it('normalizes legacy OpenAI function calls, object arguments, and array text content', async () => {
