@@ -85,7 +85,14 @@ function applySearchReplaceBlocks(
     }
 
     if (matchStart >= 0) {
-      origLines.splice(matchStart, searchLines.length, ...normReplace.split('\n'));
+      const origIndent = (origLines[matchStart]?.match(/^\s*/) ?? [''])[0] ?? '';
+      const searchIndent = (searchLines[0]?.match(/^\s*/) ?? [''])[0] ?? '';
+      let replaceLines = normReplace.split('\n');
+      if (origIndent.length > searchIndent.length && origIndent.startsWith(searchIndent)) {
+        const extraIndent = origIndent.slice(searchIndent.length);
+        replaceLines = replaceLines.map((l) => (l.trim().length > 0 ? extraIndent + l : l));
+      }
+      origLines.splice(matchStart, searchLines.length, ...replaceLines);
       working = origLines.join('\n');
       continue;
     }
@@ -111,7 +118,97 @@ function applySearchReplaceBlocks(
         }
       }
       if (strippedMatchStart >= 0) {
-        origLines.splice(strippedMatchStart, strippedSearchLines.length, ...strippedReplace.split('\n'));
+        const origIndent = (origLines[strippedMatchStart]?.match(/^\s*/) ?? [''])[0] ?? '';
+        const searchIndent = (strippedSearchLines[0]?.match(/^\s*/) ?? [''])[0] ?? '';
+        let replaceLines = strippedReplace.split('\n');
+        if (origIndent.length > searchIndent.length && origIndent.startsWith(searchIndent)) {
+          const extraIndent = origIndent.slice(searchIndent.length);
+          replaceLines = replaceLines.map((l) => (l.trim().length > 0 ? extraIndent + l : l));
+        }
+        origLines.splice(strippedMatchStart, strippedSearchLines.length, ...replaceLines);
+        working = origLines.join('\n');
+        continue;
+      }
+    }
+
+    // 4. Ellipsis-aware matching (e.g. models outputting "..." or "// ..." inside old_string to represent skipped code)
+    const ellipsisPattern = /(?:^|\n)\s*(?:\/\/\s*|\/\*\s*|#\s*|<!--\s*)?\.\.\.(?:\s*\*\/|\s*-->)?\s*(?:\n|$)/;
+    if (ellipsisPattern.test(normSearch)) {
+      const parts = normSearch.split(ellipsisPattern);
+      if (parts.length === 2 && parts[0]!.trim().length > 0 && parts[1]!.trim().length > 0) {
+        const headLines = stripLineNums(parts[0]!).trimEnd().split('\n');
+        const tailLines = stripLineNums(parts[1]!).trimStart().split('\n');
+        let headIdx = -1;
+        for (let l = 0; l <= origLines.length - headLines.length; l++) {
+          let matchesHead = true;
+          for (let j = 0; j < headLines.length; j++) {
+            if ((origLines[l + j] ?? '').trim() !== (headLines[j] ?? '').trim()) {
+              matchesHead = false;
+              break;
+            }
+          }
+          if (matchesHead) {
+            headIdx = l;
+            break;
+          }
+        }
+        if (headIdx >= 0) {
+          let tailIdx = -1;
+          const searchStart = headIdx + headLines.length;
+          for (let l = searchStart; l <= origLines.length - tailLines.length; l++) {
+            let matchesTail = true;
+            for (let j = 0; j < tailLines.length; j++) {
+              if ((origLines[l + j] ?? '').trim() !== (tailLines[j] ?? '').trim()) {
+                matchesTail = false;
+                break;
+              }
+            }
+            if (matchesTail) {
+              tailIdx = l;
+              break;
+            }
+          }
+          if (tailIdx >= 0 && tailIdx - headIdx <= 120) {
+            const replaceLines = stripLineNums(normReplace).split('\n');
+            origLines.splice(headIdx, (tailIdx + tailLines.length) - headIdx, ...replaceLines);
+            working = origLines.join('\n');
+            continue;
+          }
+        }
+      }
+    }
+
+    // 5. Multi-line Anchor matching (handles non-contiguous lines copied with omitted middle lines, e.g. L3 and L6)
+    const searchCleanLines = (strippedSearch !== normSearch ? strippedSearch : normSearch)
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0);
+    if (searchCleanLines.length >= 2) {
+      const firstAnchor = searchCleanLines[0]!;
+      const lastAnchor = searchCleanLines[searchCleanLines.length - 1]!;
+      const candidateMatches: Array<{ start: number; end: number }> = [];
+
+      for (let l = 0; l < origLines.length; l++) {
+        if ((origLines[l] ?? '').trim() === firstAnchor) {
+          const maxLookahead = Math.min(origLines.length - 1, l + 80);
+          for (let m = l + 1; m <= maxLookahead; m++) {
+            if ((origLines[m] ?? '').trim() === lastAnchor) {
+              candidateMatches.push({ start: l, end: m });
+            }
+          }
+        }
+      }
+
+      if (candidateMatches.length === 1) {
+        const { start, end } = candidateMatches[0]!;
+        const origIndent = (origLines[start]?.match(/^\s*/) ?? [''])[0] ?? '';
+        const searchIndent = (searchLines[0]?.match(/^\s*/) ?? [''])[0] ?? '';
+        let replaceLines = stripLineNums(normReplace).split('\n');
+        if (origIndent.length > searchIndent.length && origIndent.startsWith(searchIndent)) {
+          const extraIndent = origIndent.slice(searchIndent.length);
+          replaceLines = replaceLines.map((l) => (l.trim().length > 0 ? extraIndent + l : l));
+        }
+        origLines.splice(start, end - start + 1, ...replaceLines);
         working = origLines.join('\n');
         continue;
       }
@@ -338,6 +435,12 @@ export class PatchEngine {
       }
 
       const { unifiedDiff, hunks } = buildHunksAndDiff(rel, originalContent, proposedContent);
+      if (kind === 'modify' && existed && originalContent === proposedContent && params.source === 'tool_call') {
+        throw new HexwrightError(
+          'VALIDATION_ERROR',
+          `The proposed edit for "${rel}" produced no changes to the file. Ensure new_string contains modified code that differs from the existing content.`
+        );
+      }
       files.push({
         relativePath: rel,
         kind,

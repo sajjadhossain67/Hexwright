@@ -377,7 +377,7 @@ export class MalvekAgent {
       ? `${assembled.renderedContextText}\n\n## User Request\n${request.prompt}`
       : request.prompt;
     if (request.mode === 'build') {
-      userTurnContent += `\n\n[CRITICAL BUILD MODE INSTRUCTION: You are in BUILD mode. You must NOT reply with conversational explanations, roadmaps, or sample code in text. You must immediately invoke one or more tools (such as read_file, edit_file, write_file, propose_patch, or run_task) to inspect and edit the workspace files. Call the tool now.]`;
+      userTurnContent += `\n\n[CRITICAL BUILD MODE INSTRUCTION: You are in BUILD mode. You must NOT reply with conversational explanations, roadmaps, or sample code in text. You must immediately invoke one or more tools (such as read_file, edit_file, write_file, propose_patch, or run_task) to inspect and edit the workspace files. If you need to inspect existing code before modifying it, call read_file FIRST to read the real lines. Never guess function signatures or file contents without reading the file. Call the tool now.]`;
     }
     conversation.push({
       role: 'user',
@@ -528,19 +528,23 @@ export class MalvekAgent {
               continue;
             }
 
-            if (buildRequiresEdits && proposals.length === 0 && tasks.length === 0 && noEditRecoveryAttempts < 2) {
+            const realEditsCount = proposals.filter((p) =>
+              p.files.some((f) => f.hunks.length > 0 || f.kind === 'delete' || f.kind === 'create')
+            ).length;
+
+            if (buildRequiresEdits && realEditsCount === 0 && tasks.length === 0 && noEditRecoveryAttempts < 3) {
               noEditRecoveryAttempts++;
-              conversation.push({ role: 'assistant', content: turnText.slice(0, 1000) });
+              conversation.push({ role: 'assistant', content: turnText.slice(0, 1500) });
               conversation.push({
                 role: 'user',
                 content: supportsTools
-                  ? 'This is Build mode, but you replied with text without calling any tools or modifying any files. You must call a tool now: call read_file to inspect any file you need, or call edit_file / write_file to make changes to the codebase. Invoke a tool immediately.'
-                  : 'This is Build mode, but you have not changed any workspace file. Do not return another explanation or sample. Emit a <tool_call> request to read or edit files.'
+                  ? 'This is Build mode, but no files have been modified yet and you replied with text without calling an editing tool. If you have inspected files with read_file, you must now call edit_file (using exact current lines from read_file) or write_file to apply the code modifications to disk. Call edit_file or write_file now.'
+                  : 'This is Build mode, but you have not changed any workspace file. Re-emit the changes as a <tool_call> or a ```hexwright-file path="..." block to modify the file.'
               });
               continue;
             }
 
-            if (buildRequiresEdits && proposals.length === 0 && tasks.length === 0) {
+            if (buildRequiresEdits && realEditsCount === 0 && tasks.length === 0) {
               throw new HexwrightError(
                 'PROVIDER_PROTOCOL_ERROR',
                 `The selected model completed Build mode without emitting a usable file edit after ${noEditRecoveryAttempts + 1} attempts. Try a stronger coding model or explicitly name the target file.`,
@@ -623,7 +627,7 @@ export class MalvekAgent {
             this.storage.saveToolCall(logEntry);
             this.emitEvent({ type: 'run_tool_call', runId: run.id, toolCall: logEntry });
             consecutiveFailedToolCalls++;
-            if (proposals.length > 0 || consecutiveFailedToolCalls >= 3) {
+            if (consecutiveFailedToolCalls >= 8) {
               breakDueToRepeatedFailures = true;
               break;
             }
@@ -656,7 +660,7 @@ export class MalvekAgent {
           if (logEntry.status === 'failed' || logEntry.status === 'denied') {
             failedToolCounts.set(dedupKey, priorFailCount + 1);
             consecutiveFailedToolCalls++;
-            if (consecutiveFailedToolCalls >= 4 && proposals.length > 0) {
+            if (consecutiveFailedToolCalls >= 8) {
               breakDueToRepeatedFailures = true;
             }
           } else {
@@ -896,7 +900,7 @@ export class MalvekAgent {
       const bufferPaths = ctx.request.openBuffers.map((b) => b.relativePath);
 
       if (ctx.tc.name === 'read_file') {
-        const rawPath = String(args.path ?? '');
+        const rawPath = String(args.path ?? args.file_path ?? args.filepath ?? args.file ?? '');
         const rel = findMatchingWorkspacePath(ctx.workspace.rootPath, rawPath, bufferPaths);
         const openBuf = ctx.request.openBuffers.find((b) => normalizeRelativePath(b.relativePath) === rel);
         let content: string;
@@ -906,26 +910,39 @@ export class MalvekAgent {
           content = (await this.fs.readFile(ctx.workspace.rootPath, rel)).content;
         }
         const allLines = content.split(/\r?\n/);
-        const startLine = args.start_line ? Math.max(1, Number(args.start_line)) : 1;
-        const endLine = args.end_line ? Math.min(allLines.length, Number(args.end_line)) : allLines.length;
+        const rawStart = args.start_line ?? args.startLine ?? args.line_start ?? args.from_line;
+        const rawEnd = args.end_line ?? args.endLine ?? args.line_end ?? args.to_line;
+        const startLine = rawStart ? Math.max(1, Number(rawStart)) : 1;
+        const endLine = rawEnd ? Math.min(allLines.length, Number(rawEnd)) : allLines.length;
         const slice =
-          args.start_line || args.end_line
+          rawStart || rawEnd
             ? allLines.slice(startLine - 1, endLine).join('\n')
             : content;
         saveLog('executed', `Read ${rel} (L${startLine}-${endLine}, ${slice.length} chars)`);
-        return JSON.stringify({ path: rel, totalLines: allLines.length, startLine, endLine, content: slice });
+        const reminder = ctx.request.mode === 'build'
+          ? ' [BUILD MODE: Now call edit_file (using exact lines from this content) or write_file to apply your modifications to this file.]'
+          : '';
+        return JSON.stringify({
+          path: rel,
+          totalLines: allLines.length,
+          startLine,
+          endLine,
+          content: slice,
+          ...(reminder ? { directive: reminder.trim() } : {})
+        });
       }
 
       if (ctx.tc.name === 'list_files') {
+        const dir = args.directory ?? args.path ?? args.dir ?? '';
         const files = await this.fs.listAllFiles(ctx.workspace.rootPath, ctx.workspace.excludedPaths);
-        const dirFilter = args.directory ? normalizeRelativePath(String(args.directory)) : '';
+        const dirFilter = dir ? normalizeRelativePath(String(dir)) : '';
         const filtered = dirFilter ? files.filter((f) => f.startsWith(dirFilter)) : files;
         saveLog('executed', `Listed ${filtered.length} files`);
         return JSON.stringify({ files: filtered.slice(0, 300) });
       }
 
       if (ctx.tc.name === 'search_files') {
-        const query = String(args.query ?? '');
+        const query = String(args.query ?? args.search ?? args.pattern ?? args.text ?? '');
         const matches = await this.fs.searchProject(ctx.workspace.rootPath, query, {
           regex: Boolean(args.regex),
           maxResults: 60,
@@ -936,11 +953,11 @@ export class MalvekAgent {
       }
 
       if (ctx.tc.name === 'edit_file') {
-        const rawPath = String(args.path ?? '');
+        const rawPath = String(args.path ?? args.file_path ?? args.filepath ?? args.file ?? '');
         const rel = findMatchingWorkspacePath(ctx.workspace.rootPath, rawPath, bufferPaths);
-        const oldStr = String(args.old_string ?? '');
-        const newStr = String(args.new_string ?? '');
-        const replaceAll = Boolean(args.replace_all);
+        const oldStr = String(args.old_string ?? args.old_str ?? args.search ?? args.target ?? args.original ?? '');
+        const newStr = String(args.new_string ?? args.new_str ?? args.replace ?? args.replacement ?? '');
+        const replaceAll = Boolean(args.replace_all ?? args.replaceAll);
         const summary = String(args.summary ?? `Edit ${rel}`);
         return await commitProposalEdits(summary, [
           {
@@ -952,15 +969,21 @@ export class MalvekAgent {
       }
 
       if (ctx.tc.name === 'write_file') {
-        const rawPath = String(args.path ?? '');
+        const rawPath = String(args.path ?? args.file_path ?? args.filepath ?? args.file ?? '');
         const rel = findMatchingWorkspacePath(ctx.workspace.rootPath, rawPath, bufferPaths);
-        const content = args.content !== undefined ? String(args.content) : '';
+        let content = String(args.content ?? args.text ?? args.code ?? args.body ?? args.new_content ?? '');
+        // Strip accidental line number prefixes ("1: ", "2: ") if model copied from numbered context excerpts
+        const stripLineNums = (t: string): string => t.replace(/(^|\n)\s*\d+:\s?/g, '$1');
+        const stripped = stripLineNums(content);
+        if (stripped !== content && (/^1:\s/m.test(content) || /\n1:\s/m.test(content))) {
+          content = stripped;
+        }
         const summary = String(args.summary ?? `Write ${rel}`);
         return await commitProposalEdits(summary, [{ relativePath: rel, content }]);
       }
 
       if (ctx.tc.name === 'delete_file') {
-        const rawPath = String(args.path ?? '');
+        const rawPath = String(args.path ?? args.file_path ?? args.filepath ?? args.file ?? '');
         const rel = findMatchingWorkspacePath(ctx.workspace.rootPath, rawPath, bufferPaths);
         const summary = String(args.summary ?? `Delete ${rel}`);
         return await commitProposalEdits(summary, [{ relativePath: rel, kind: 'delete', content: '' }]);
@@ -969,11 +992,15 @@ export class MalvekAgent {
       if (ctx.tc.name === 'propose_patch') {
         const rawEdits = Array.isArray(args.edits) ? (args.edits as Array<Record<string, unknown>>) : [];
         const edits: ProposedEditInput[] = rawEdits.map((e) => ({
-          relativePath: String(e.path ?? ''),
+          relativePath: findMatchingWorkspacePath(
+            ctx.workspace.rootPath,
+            String(e.path ?? e.file_path ?? e.filepath ?? e.file ?? e.relativePath ?? ''),
+            bufferPaths
+          ),
           kind: (e.kind as ProposedEditInput['kind']) ?? undefined,
-          content: e.content !== undefined ? String(e.content) : ''
+          content: String(e.content ?? e.text ?? e.code ?? '')
         }));
-        const summary = String(args.summary ?? 'Proposed multi-file patch');
+        const summary = String(args.summary ?? `Multi-file patch (${edits.length} edit${edits.length === 1 ? '' : 's'})`);
         return await commitProposalEdits(summary, edits);
       }
 

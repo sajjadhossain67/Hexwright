@@ -1055,4 +1055,144 @@ describe('Core Malvek agent loop, two-file regression, selective undo, conflicts
       ollamaTextToolServer.close();
     }
   });
+
+  it('handles search-replace with ellipsis and anchor matching for non-contiguous excerpts', async () => {
+    const { repoDir, dbPath } = createRegressionFixture();
+    const backend = new HexwrightBackend({ dbPath });
+    try {
+      const { workspace } = await backend.openWorkspace(repoDir);
+      const sess = backend.storage.createSession({
+        workspaceId: workspace.id,
+        title: 'Anchor test',
+        providerProfileId: null,
+        modelId: null,
+        localOnly: true
+      });
+      const testRunId = 'run-anchor-test';
+      backend.storage.saveRun({
+        id: testRunId,
+        sessionId: sess.id,
+        workspaceId: workspace.id,
+        mode: 'build',
+        status: 'applying',
+        providerProfileId: 'prov_test',
+        providerName: 'Mock',
+        modelId: 'mock',
+        isLocal: true,
+        approvalMode: 'review-before-apply',
+        prompt: 'Anchor test',
+        assistantOutput: '',
+        usage: null,
+        error: null,
+        interruptedReason: null,
+        startedAt: new Date().toISOString(),
+        finishedAt: null
+      });
+
+      const testFile = path.join(repoDir, 'src', 'multiline.txt');
+      fs.writeFileSync(
+        testFile,
+        [
+          '# Header line',
+          'First line to match',
+          'Middle line A that the model skips',
+          'Middle line B that the model skips',
+          'Last line to match',
+          '# Footer line'
+        ].join('\n'),
+        'utf8'
+      );
+
+      // 1. Anchor match where model skips middle lines (like line 3 and line 6 in MIGRATION_AND_RELEASE.md)
+      const proposal1 = await backend.patchEngine.createProposal({
+        runId: testRunId,
+        workspaceId: workspace.id,
+        workspaceRoot: repoDir,
+        summary: 'Anchor match test',
+        source: 'tool_call',
+        edits: [
+          {
+            relativePath: 'src/multiline.txt',
+            kind: 'modify',
+            searchReplaces: [
+              {
+                search: 'First line to match\nLast line to match',
+                replace: 'Replacement line from anchor matching'
+              }
+            ]
+          }
+        ],
+        openBuffers: []
+      });
+
+      const applied1 = await backend.patchEngine.applyProposal({
+        proposalId: proposal1.id,
+        workspaceRoot: repoDir,
+        openBuffers: []
+      });
+
+      expect(applied1.conflicts).toHaveLength(0);
+      const contentAfterAnchor = fs.readFileSync(testFile, 'utf8');
+      expect(contentAfterAnchor).toContain('Replacement line from anchor matching');
+      expect(contentAfterAnchor).not.toContain('Middle line A');
+
+      // 2. Ellipsis match where model emits "..." between prefix and suffix
+      const proposal2 = await backend.patchEngine.createProposal({
+        runId: testRunId,
+        workspaceId: workspace.id,
+        workspaceRoot: repoDir,
+        summary: 'Ellipsis match test',
+        source: 'tool_call',
+        edits: [
+          {
+            relativePath: 'src/multiline.txt',
+            kind: 'modify',
+            searchReplaces: [
+              {
+                search: '# Header line\n// ...\n# Footer line',
+                replace: 'Completely replaced block'
+              }
+            ]
+          }
+        ],
+        openBuffers: []
+      });
+
+      const applied2 = await backend.patchEngine.applyProposal({
+        proposalId: proposal2.id,
+        workspaceRoot: repoDir,
+        openBuffers: []
+      });
+
+      expect(applied2.conflicts).toHaveLength(0);
+      const contentAfterEllipsis = fs.readFileSync(testFile, 'utf8');
+      expect(contentAfterEllipsis).toBe('Completely replaced block');
+
+      // 3. Rejection of no-op edits
+      await expect(
+        backend.patchEngine.createProposal({
+          runId: testRunId,
+          workspaceId: workspace.id,
+          workspaceRoot: repoDir,
+          summary: 'No-op edit test',
+          source: 'tool_call',
+          edits: [
+            {
+              relativePath: 'src/multiline.txt',
+              kind: 'modify',
+              searchReplaces: [
+                {
+                  search: 'Completely replaced block',
+                  replace: 'Completely replaced block'
+                }
+              ]
+            }
+          ],
+          openBuffers: []
+        })
+      ).rejects.toThrow(/Search block #1.*has identical old_string and new_string/);
+    } finally {
+      await backend.shutdown();
+    }
+  });
 });
